@@ -40,12 +40,8 @@ fn verify_packet(packet: &mut PacketRefMut, reject_non_vote: bool) -> bool {
             if signatures.is_empty() {
                 (is_simple_vote_tx, false)
             } else {
-                let message = view.message_data();
-                let static_account_keys = view.static_account_keys();
-                let verified = signatures
-                    .iter()
-                    .zip(static_account_keys.iter())
-                    .all(|(signature, pubkey)| signature.verify(pubkey.as_ref(), message));
+                // PoC: Falcon-512 for everything except simple votes.
+                let verified = agave_pq_auth::verify_transaction_view(&view);
                 (is_simple_vote_tx, verified)
             }
         }

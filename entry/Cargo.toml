@@ -24,6 +24,7 @@ agave-unstable-api = []
 dev-context-only-utils = []
 
 [dependencies]
+agave-pq-auth = { workspace = true }
 agave-transaction-view = { workspace = true }
 agave-votor-messages = { workspace = true }
 bytes = { workspace = true }

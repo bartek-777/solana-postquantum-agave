@@ -258,17 +258,11 @@ where
     /// Verifies all collected signatures in parallel on the current rayon
     /// thread pool, checking each signature individually.
     pub fn verify(&self) -> Result<()> {
+        // PoC: Falcon-512 for everything except simple votes.
         let all_valid = self
             .signatures
             .par_iter()
-            .flat_map_iter(|tx| {
-                let message = tx.transaction_view.message_data();
-                tx.signatures
-                    .iter()
-                    .zip(tx.signer_pubkeys.iter())
-                    .map(move |(signature, pubkey)| (signature, pubkey, message))
-            })
-            .all(|(signature, pubkey, message)| signature.verify(pubkey.as_ref(), message));
+            .all(|tx| agave_pq_auth::verify_transaction_view(&tx.transaction_view));
 
         if all_valid {
             Ok(())
@@ -282,17 +276,7 @@ where
     /// [`Self::verify`].
     pub fn verify_single_loop_for_benches(&self) -> Result<()> {
         self.signatures.par_iter().try_for_each(|tx_signatures| {
-            if tx_signatures
-                .signatures
-                .iter()
-                .zip(tx_signatures.signer_pubkeys.iter())
-                .all(|(signature, pubkey)| {
-                    signature.verify(
-                        pubkey.as_ref(),
-                        tx_signatures.transaction_view.message_data(),
-                    )
-                })
-            {
+            if agave_pq_auth::verify_transaction_view(&tx_signatures.transaction_view) {
                 Ok(())
             } else {
                 Err(TransactionError::SignatureFailure)
@@ -310,12 +294,7 @@ where
 
     pub fn verify_signatures(&self, index: usize) -> bool {
         let tx_data = &self.signatures[index];
-        let message = tx_data.transaction_view.message_data();
-        tx_data
-            .signatures
-            .iter()
-            .zip(&tx_data.signer_pubkeys)
-            .all(|(signature, pubkey)| signature.verify(pubkey.as_ref(), message))
+        agave_pq_auth::verify_transaction_view(&tx_data.transaction_view)
     }
 
     pub fn vote_transaction_message_hash(&self, index: usize) -> Option<Hash> {

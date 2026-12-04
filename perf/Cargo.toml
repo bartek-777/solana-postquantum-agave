@@ -41,6 +41,7 @@ frozen-abi = [
 ]
 
 [dependencies]
+agave-pq-auth = { workspace = true }
 agave-transaction-view = { workspace = true }
 ahash = { workspace = true }
 arc-swap = { workspace = true }

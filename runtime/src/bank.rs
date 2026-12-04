@@ -5789,15 +5789,9 @@ impl Bank {
                 .map_err(|_| TransactionError::SanitizeFailure)?;
 
             if verification_mode == TransactionVerificationMode::FullVerification {
-                let message_data = sanitized_tx.message_data();
-                let keys = sanitized_tx.static_account_keys().iter();
-                let signatures = sanitized_tx.signatures().iter();
-
-                for (key, signature) in keys.zip(signatures) {
-                    let valid_signature = signature.verify(key.as_ref(), message_data);
-                    if !valid_signature {
-                        return Err(TransactionError::SignatureFailure);
-                    }
+                // PoC: Falcon-512 for everything except simple votes.
+                if !agave_pq_auth::verify_transaction_view(&sanitized_tx) {
+                    return Err(TransactionError::SignatureFailure);
                 }
             };
 

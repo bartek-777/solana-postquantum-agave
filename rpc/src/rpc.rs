@@ -4001,7 +4001,8 @@ pub mod rpc_full {
             }
 
             if !skip_preflight {
-                let verification_error = transaction.verify().err();
+                // PoC: Falcon-512 for everything except simple votes.
+                let verification_error = pq_verification_error(&wire_transaction);
 
                 if verification_error.is_none() && !meta.config.skip_preflight_health_check {
                     match meta.health.check() {
@@ -4109,7 +4110,7 @@ pub mod rpc_full {
                     "unsupported encoding: {tx_encoding}. Supported encodings: base58, base64"
                 ))
             })?;
-            let (_, mut unsanitized_tx) =
+            let (wire_transaction, mut unsanitized_tx) =
                 decode_and_deserialize::<VersionedTransaction>(data, binary_encoding)?;
 
             let bank = &*meta.get_bank_with_config(RpcContextConfig {
@@ -4140,7 +4141,7 @@ pub mod rpc_full {
                 sanitize_transaction(unsanitized_tx, bank, bank.get_reserved_account_keys())?;
 
             let verification_error = if sig_verify {
-                transaction.verify().err()
+                pq_verification_error(&wire_transaction)
             } else {
                 None
             };
@@ -4608,6 +4609,14 @@ pub fn create_test_transaction_entries(
 
 #[cfg(feature = "dev-context-only-utils")]
 pub fn populate_blockstore_for_tests(
+/// PoC: the fork's signature rule (Falcon-512 except simple votes), applied
+/// to the transaction exactly as it arrived on the wire.
+fn pq_verification_error(wire_transaction: &[u8]) -> Option<TransactionError> {
+    let config = solana_runtime_transaction::sanitize_config::sanitize_config();
+    (!agave_pq_auth::verify_wire_transaction(wire_transaction, &config))
+        .then_some(TransactionError::SignatureFailure)
+}
+
     entries: Vec<Entry>,
     bank: Arc<Bank>,
     blockstore: Arc<Blockstore>,
