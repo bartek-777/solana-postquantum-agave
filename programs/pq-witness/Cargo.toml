@@ -1,0 +1,18 @@
+[package]
+name = "solana-pq-witness-program"
+description = "PoC: no-op built-in whose instruction data carries post-quantum signatures"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+publish = false
+
+[lib]
+crate-type = ["lib"]
+name = "solana_pq_witness_program"
+
+[features]
+agave-unstable-api = []
+
+[dependencies]
+agave-pq-auth = { workspace = true }
+solana-program-runtime = { workspace = true }

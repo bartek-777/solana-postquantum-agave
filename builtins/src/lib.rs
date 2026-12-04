@@ -86,6 +86,14 @@ pub static BUILTINS: &[BuiltinPrototype] = &[
         program_id: solana_sdk_ids::compute_budget::id(),
         register_fn: solana_compute_budget_program::Entrypoint::register,
     },
+    // PoC: carries post-quantum signatures; see `agave-pq-auth`.
+    BuiltinPrototype {
+        core_bpf_migration_config: None,
+        name: "pq_witness_program",
+        enable_feature_id: None,
+        program_id: solana_pq_witness_program::ID,
+        register_fn: solana_pq_witness_program::Entrypoint::register,
+    },
     BuiltinPrototype {
         #[cfg(not(feature = "dev-context-only-utils"))]
         core_bpf_migration_config: None,

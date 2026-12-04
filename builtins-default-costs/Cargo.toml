@@ -26,6 +26,7 @@ dev-context-only-utils = ["dep:qualifier_attr"]
 
 [dependencies]
 agave-feature-set = { workspace = true }
+agave-pq-auth = { workspace = true }
 ahash = { workspace = true }
 qualifier_attr = { workspace = true, optional = true }
 solana-pubkey = { workspace = true }

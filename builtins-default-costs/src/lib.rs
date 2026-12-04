@@ -108,6 +108,7 @@ pub const MIGRATING_BUILTINS_COSTS: &[(Pubkey, BuiltinCost)] = &[
 const NON_MIGRATING_BUILTINS_COSTS: &[(Pubkey, BuiltinCost)] = &[
     (system_program::id(), BuiltinCost::NotMigrating),
     (compute_budget::id(), BuiltinCost::NotMigrating),
+    (agave_pq_auth::witness_program::ID, BuiltinCost::NotMigrating),
     (bpf_loader_upgradeable::id(), BuiltinCost::NotMigrating),
     (bpf_loader_deprecated::id(), BuiltinCost::NotMigrating),
     (bpf_loader::id(), BuiltinCost::NotMigrating),

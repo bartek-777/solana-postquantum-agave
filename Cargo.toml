@@ -66,6 +66,7 @@ members = [
     "programs/bpf-loader-tests",
     "programs/bpf_loader",
     "programs/compute-budget",
+    "programs/pq-witness",
     "programs/compute-budget-bench",
     "programs/ed25519-tests",
     "programs/system",
@@ -432,6 +433,7 @@ solana-notifier = { path = "notifier", version = "=4.4.2", features = ["agave-un
 solana-offchain-message = "4.0.0"
 solana-packet = "4.3.0"
 solana-perf = { path = "perf", version = "=4.4.2", features = ["agave-unstable-api"] }
+solana-pq-witness-program = { path = "programs/pq-witness", version = "=4.4.2", features = ["agave-unstable-api"] }
 solana-poh = { path = "poh", version = "=4.4.2", features = ["agave-unstable-api"] }
 solana-poh-config = "3.1.0"
 solana-poseidon = "5.0.0"
