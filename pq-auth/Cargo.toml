@@ -1,0 +1,28 @@
+[package]
+name = "agave-pq-auth"
+description = "PoC: post-quantum (Falcon-512) transaction authorization for the Agave fork"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+publish = false
+
+[features]
+# Key generation and signing; only clients need this.
+sign = ["dep:fn-dsa-kgen", "dep:fn-dsa-sign", "dep:rand_core"]
+# Test harness only: also accept ordinary Ed25519 transactions that carry no
+# witness. Enabled by `solana-local-cluster`, whose cluster tests fund and
+# exercise validators with Ed25519 keys. Never enabled for the validator binary.
+legacy-ed25519-for-tests = []
+
+[dependencies]
+agave-transaction-view = { workspace = true }
+fn-dsa-comm = "0.4"
+fn-dsa-kgen = { version = "0.4", optional = true }
+fn-dsa-sign = { version = "0.4", optional = true }
+fn-dsa-vrfy = "0.4"
+# Operating-system randomness for signature salts.
+rand_core = { version = "0.6", features = ["getrandom"], optional = true }
+sha2 = "0.10"
+solana-pubkey = { workspace = true }
+solana-sdk-ids = { workspace = true }
+solana-signature = { workspace = true, features = ["verify"] }

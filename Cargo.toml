@@ -56,6 +56,7 @@ members = [
     "net-utils",
     "notifier",
     "perf",
+    "pq-auth",
     "poh",
     "poh-bench",
     "precompiles",
@@ -179,6 +180,7 @@ agave-io-uring = { path = "io-uring", version = "=4.4.2", features = ["agave-uns
 agave-jemalloc = { path = "jemalloc", version = "=4.4.2", features = ["agave-unstable-api"] }
 agave-logger = { path = "logger", version = "=4.4.2", features = ["agave-unstable-api"] }
 agave-math-utils = { path = "math-utils", version = "=4.4.2", features = ["agave-unstable-api"] }
+agave-pq-auth = { path = "pq-auth", version = "=4.4.2" }
 agave-precompiles = { path = "precompiles", version = "=4.4.2", features = ["agave-unstable-api"] }
 agave-random = { path = "random", version = "=4.4.2", features = ["agave-unstable-api"] }
 agave-reserved-account-keys = { path = "reserved-account-keys", version = "=4.4.2", features = ["agave-unstable-api"] }
@@ -583,6 +585,18 @@ opt-level = 3
 # curve25519 field arithmetic instead of depending on the curve25519-dalek
 # package, so the override above no longer covers signature verification.
 [profile.dev.package.solana-ed25519]
+opt-level = 3
+
+[profile.dev.package.fn-dsa-comm]
+opt-level = 3
+
+[profile.dev.package.fn-dsa-vrfy]
+opt-level = 3
+
+[profile.dev.package.fn-dsa-sign]
+opt-level = 3
+
+[profile.dev.package.fn-dsa-kgen]
 opt-level = 3
 
 [profile.full-dev]
