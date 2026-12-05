@@ -24,7 +24,10 @@ use {
 /// Max new packets per slot in steady state:
 /// - Notarize + Finalize votes
 /// - NotarizeFallback + Notarize + FastFinalize + Finalize certificates
-const NEW_PACKETS_PER_SLOT: usize = 6;
+/// - PoC key rotation: Ax key chunks and announcement
+/// - PoC approvals: one notarization (or fallback) approval and one skip approval
+/// - PoC block commitment: one forward of the leader's commitment as a relay
+const NEW_PACKETS_PER_SLOT: usize = 6 + agave_votor_messages::ax::KEY_PACKETS_PER_SLOT + 2 + 1;
 
 /// The amount of packets we should send per second from the standstill queue
 const STANDSTILL_REFRESH_BATCH_SIZE: usize = 20;
@@ -71,6 +74,11 @@ pub enum BLSOp {
     PushCertificates { certificates: Vec<Arc<Certificate>> },
     RefreshVotes { votes: Vec<Arc<VoteMessage>> },
     RefreshCertificates { certificates: Vec<Arc<Certificate>> },
+    /// PoC: messages that carry only Ax signatures: pieces of this
+    /// validator's next key table, and approvals.
+    PushAxKeyMessages {
+        messages: Vec<VersionedWireConsensusMessage>,
+    },
 }
 
 #[derive(Debug)]
@@ -261,6 +269,22 @@ impl VotingService {
             standstill_queue.prune(highest_finalized_slot.slot());
 
             // Refresh the latest finalization (either Finalize + Notarize or FastFinalize)
+            //
+            // PoC (white paper 5.4): not in this fork. There are no
+            // transferable certificates; the "certificate" held here carries
+            // a placeholder where upstream has an aggregate signature. This
+            // was the one place that still sent one, past the
+            // `BROADCAST_CERTIFICATES` switch: a node that had been in
+            // standstill (typically the first node of a cluster, alone for a
+            // while) sent it to every peer once a block was finalized, the
+            // peers failed to verify it and banned the node from the vote
+            // transport for ten seconds. Stalled nodes re-send their votes
+            // and approvals instead (below, and `VotorEvent::Standstill`).
+            let certificates = if crate::consensus_pool_service::BROADCAST_CERTIFICATES {
+                certificates
+            } else {
+                Vec::new()
+            };
             for certificate in certificates {
                 let message = VersionedWireConsensusMessage::new_from_cert(
                     certificate,
@@ -321,6 +345,11 @@ impl VotingService {
                     cluster_info.my_shred_version(),
                 );
                 Self::broadcast_consensus_message(&msg, egress);
+            }
+            BLSOp::PushAxKeyMessages { messages } => {
+                for msg in &messages {
+                    Self::broadcast_consensus_message(msg, egress);
+                }
             }
             BLSOp::PushCertificates { certificates } => {
                 for certificate in certificates {
@@ -427,6 +456,7 @@ mod tests {
         let payload = get_vote_payload_to_sign(vote, shred_version);
         let signature = SignatureAffine::from(bls_keypair.sign(&payload));
         VoteMessage {
+            ax: Vec::new(),
             vote,
             signature,
             rank,
@@ -450,17 +480,20 @@ mod tests {
 
     #[test]
     fn test_rate_limit_pps_for_slot_duration() {
+        // 12 packets per slot (6 votes and certificates, 3 key chunks,
+        // 2 approvals, 1 relayed block commitment) and 20 per second of
+        // standstill refresh.
         assert_eq!(
             rate_limit_pps_for_slot_duration(Duration::from_millis(100)),
-            80
+            140
         );
         assert_eq!(
             rate_limit_pps_for_slot_duration(Duration::from_millis(200)),
-            50
+            80
         );
         assert_eq!(
             rate_limit_pps_for_slot_duration(Duration::from_millis(400)),
-            35
+            50
         );
     }
 
@@ -475,6 +508,76 @@ mod tests {
                 "limit {limit} is below the honest rate at {duration:?}"
             );
         }
+    }
+
+    /// PoC: a stalled node that has seen a block finalized re-sends its
+    /// votes but no certificate. Upstream also sent the finalization
+    /// certificate here; in this fork that made peers ban the node (they
+    /// could not verify its placeholder signature).
+    #[test]
+    fn standstill_refresh_sends_votes_but_no_certificate() {
+        use {
+            agave_votor_messages::{
+                certificate::{CertSignature, FastFinalizeCert},
+                consensus_message::Block,
+            },
+            bitvec::prelude::{BitVec, Lsb0},
+            solana_signer_store::encode_base2,
+        };
+        let validator_keypairs: Vec<_> =
+            (0..4).map(|_| ValidatorVoteKeypairs::new_rand()).collect();
+        let genesis = create_genesis_config_with_alpenglow_vote_accounts(
+            1_000_000_000,
+            &validator_keypairs,
+            vec![100; validator_keypairs.len()],
+        );
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        let keypair = Keypair::new_falcon();
+        let cluster_info = ClusterInfo::new(
+            ContactInfo::new_localhost(&keypair.pubkey(), 0),
+            Arc::new(keypair),
+            SocketAddrSpace::Unspecified,
+        );
+        let shred_version = cluster_info.my_shred_version();
+
+        // The node has a finalized block on record ...
+        let signers = BitVec::<u8, Lsb0>::repeat(true, validator_keypairs.len());
+        let finalized = ValidatedBlockFinalizationCert::from_validated_fast(
+            FastFinalizeCert {
+                block: Block {
+                    slot: 3,
+                    block_id: solana_hash::Hash::new_unique(),
+                },
+                signature: CertSignature {
+                    signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
+                    bitmap: encode_base2(&signers).unwrap(),
+                },
+            },
+            &bank,
+        );
+        assert!(!finalized.clone_certificates().is_empty());
+        let highest_finalized = RwLock::new(Some(finalized));
+        // ... and votes for later slots waiting to be re-sent.
+        let vote = test_vote_message(Vote::new_skip_vote(5), 1, shred_version);
+        let old_vote = test_vote_message(Vote::new_skip_vote(2), 1, shred_version);
+        let mut queue = StandstillRefreshQueue::default();
+        queue.insert(vote.clone());
+        queue.insert(old_vote);
+        queue.last_refresh = Instant::now() - 2 * STANDSTILL_REFRESH_INTERVAL;
+
+        let (egress, mut sent) = mpsc::channel(16);
+        VotingService::maybe_handle_standstill_queue(
+            &mut queue,
+            &highest_finalized,
+            &cluster_info,
+            &egress,
+        );
+        let mut messages = vec![];
+        while let Ok(message) = sent.try_recv() {
+            messages.push(message);
+        }
+        // Only the vote for the slot after the finalized one goes out.
+        assert_eq!(messages, vec![Bytes::from(wincode::serialize(&vote).unwrap())]);
     }
 
     #[test]
@@ -661,9 +764,9 @@ mod tests {
             _ => panic!("expected message is required for certificate operations"),
         });
 
-        let listener_kp = Keypair::new();
+        let listener_kp = Keypair::new_falcon();
         let listener_pubkey = listener_kp.pubkey();
-        let client_kp = Keypair::new();
+        let client_kp = Keypair::new_falcon();
         let client_pubkey = client_kp.pubkey();
 
         // Listener must admit the client, but never pushes to it.

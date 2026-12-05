@@ -69,7 +69,28 @@ impl PoolVote {
 pub(crate) enum PoolMessage {
     Votes(Vec<PoolVote>),
     Certificates(Vec<Certificate>),
+    /// PoC: approvals whose Ax signatures were verified.
+    Approvals(Vec<agave_votor_messages::approval::VerifiedApproval>),
 }
+
+/// PoC, after the white paper 5.4, definition 59: the pool no
+/// longer broadcasts certificates. Other nodes ignore them anyway.
+pub const BROADCAST_CERTIFICATES: bool = false;
+
+/// PoC (white paper 5.3, after definition 53): "As soon as a validator sees
+/// gamma copies of the block commitment, the validator can also start
+/// repairing the block if necessary." The commitment names the block (slot
+/// and hash), so the block can be fetched by its hash before any vote for it
+/// is seen. "If necessary" is taken as: the block is still not complete in
+/// the blockstore this long after its commitment became ready. Slices
+/// normally arrive just before the commitment, so asking at once would
+/// repair blocks that are only a few milliseconds late.
+pub(crate) const COMMITMENT_REPAIR_DELAY: Duration = Duration::from_millis(400);
+
+/// PoC: blocks requested from repair because their commitment was ready and
+/// they had not arrived, across all nodes in this process.
+pub static COMMITMENT_REPAIRS_REQUESTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Maximum number of messages to process from a selected message channel before
 /// returning to channel selection. This keeps a continuously busy channel from
@@ -237,7 +258,7 @@ impl ConsensusPoolService {
         num_certs: usize,
         stats: &mut ConsensusPoolServiceStats,
     ) -> Result<(), &'static str> {
-        if num_certs == 0 {
+        if num_certs == 0 || !BROADCAST_CERTIFICATES {
             return Ok(());
         }
         // If we are not a staked identity (hot spare / RPC / new validator / failed VAT)
@@ -287,6 +308,9 @@ impl ConsensusPoolService {
         // Track pending safe-to-notar blocks for intrawindow slots.
         let mut pending_safe_to_notar = HashSet::new();
 
+        // PoC: blocks whose commitment became ready, with the time it did.
+        let mut pending_commitment_repairs = std::collections::VecDeque::new();
+
         // Ingest votes into consensus pool and notify voting loop of new events
         while !ctx.exit.load(Ordering::Relaxed) {
             // Kick off parent ready event, this either happens:
@@ -334,17 +358,27 @@ impl ConsensusPoolService {
                 &mut events,
                 stats,
             )?;
+            // PoC: a ready commitment names a block; if the block does not
+            // arrive shortly, fetch it by its hash.
+            for event in &events {
+                if let VotorEvent::BlockCommitment(block) = event {
+                    pending_commitment_repairs.push_back((Instant::now(), *block));
+                }
+            }
+            Self::process_commitment_repairs(ctx, &mut pending_commitment_repairs)?;
             let my_pubkey = ctx.cluster_info.id();
             for event in events.drain(..) {
                 blocking_send(&my_pubkey, &ctx.event_sender, event, "event_sender")?;
             }
 
-            let wait_timeout = if pending_safe_to_notar.is_empty() {
-                Duration::from_secs(1)
-            } else {
+            let wait_timeout = if !pending_safe_to_notar.is_empty() {
                 // If there are pending blocks that are waiting for repair in order to emit
                 // SafeToNotar events, use a shorter timeout
                 Duration::from_millis(20)
+            } else if !pending_commitment_repairs.is_empty() {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_secs(1)
             };
 
             Self::receive_msgs(
@@ -363,6 +397,51 @@ impl ConsensusPoolService {
 
     /// Adds a vote to the consensus pool.
     ///
+    /// PoC (white paper 5.3): a notarization vote from the leader of its slot
+    /// is that leader's block commitment. Votes reaching this point have had
+    /// their Ax proof verified (or are this validator's own), so the event
+    /// tells the voting loop that the leader has vouched for this exact block
+    /// with a post-quantum signature.
+    fn note_block_commitments(
+        ctx: &ConsensusPoolContext,
+        root_bank: &Bank,
+        msg: &PoolMessage,
+        events: &mut Vec<VotorEvent>,
+    ) {
+        let PoolMessage::Votes(votes) = msg else {
+            return;
+        };
+        for pool_vote in votes {
+            let Vote::Notarize(notarize) = pool_vote.vote() else {
+                continue;
+            };
+            let slot = notarize.block.slot;
+            let Some(leader) = ctx
+                .leader_schedule_cache
+                .slot_leader_at(slot, Some(root_bank))
+            else {
+                continue;
+            };
+            let Some(rank_map) = root_bank.get_rank_map(slot) else {
+                continue;
+            };
+            let Some((leader_rank, _)) = rank_map.get_ranked_entry_for_node(&leader.id) else {
+                continue;
+            };
+            // Only our own block is committed to here: we need no relays
+            // to know what we produced. Other leaders' commitments are
+            // counted per relay by the vote verifier (definition 53), which
+            // reports them as `SigVerifiedBatch::BlockCommitments`.
+            let from_leader = match pool_vote {
+                PoolVote::Own(own) => own.rank == leader_rank,
+                PoolVote::External(_) => false,
+            };
+            if from_leader {
+                events.push(VotorEvent::BlockCommitment(notarize.block));
+            }
+        }
+    }
+
     /// If a new finalization slot was recognized, returns the slot
     fn add_pool_msg(
         root_bank: &Bank,
@@ -457,6 +536,51 @@ impl ConsensusPoolService {
                 stats.parent_ready_produce_window += 1;
             }
         }
+    }
+
+    /// PoC (white paper 5.3): requests repair, by hash, of the blocks whose
+    /// commitment has been ready for [`COMMITMENT_REPAIR_DELAY`] and that are
+    /// still not complete in the blockstore. `pending` is in order of time.
+    fn process_commitment_repairs(
+        ctx: &ConsensusPoolContext,
+        pending: &mut std::collections::VecDeque<(Instant, Block)>,
+    ) -> Result<(), &'static str> {
+        let root_slot = ctx.sharable_banks.root().slot();
+        while let Some((since, block)) = pending.front().copied() {
+            if since.elapsed() < COMMITMENT_REPAIR_DELAY {
+                break;
+            }
+            pending.pop_front();
+            let have_block = block.slot <= root_slot
+                || ctx
+                    .blockstore
+                    .get_slot_meta_for_block_id(block.slot, block.block_id)
+                    .expect("Blockstore operations must succeed")
+                    .is_some();
+            if have_block {
+                continue;
+            }
+            match ctx
+                .repair_event_sender
+                .try_send(RepairEvent::FetchBlock { block })
+            {
+                Ok(()) => {
+                    COMMITMENT_REPAIRS_REQUESTED.fetch_add(1, Ordering::Relaxed);
+                    info!(
+                        "{}: block {block:?} has a ready commitment but has not arrived; \
+                         repairing it",
+                        ctx.cluster_info.id()
+                    );
+                }
+                // Try again on the next pass.
+                Err(TrySendError::Full(_)) => {
+                    pending.push_front((since, block));
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => return Err("repair_event_sender"),
+            }
+        }
+        Ok(())
     }
 
     /// Process pending safe-to-notar blocks for intrawindow slots.
@@ -568,6 +692,7 @@ impl ConsensusPoolService {
             own_votes_received = own_votes_received.saturating_add(1);
             let pool_msg = PoolMessage::Votes(vec![PoolVote::Own(msg)]);
             let root_bank = ctx.sharable_banks.root();
+            Self::note_block_commitments(ctx, &root_bank, &pool_msg, events);
             let (new_finalized_slot, mut new_certs_to_send) = Self::add_pool_msg(
                 &root_bank,
                 &ctx.cluster_info.id(),
@@ -662,8 +787,36 @@ impl ConsensusPoolService {
                     msgs_received = msgs_received.saturating_add(certs.len() as u64);
                     PoolMessage::Certificates(certs)
                 }
+                SigVerifiedBatch::Approvals(approvals) => {
+                    msgs_received = msgs_received.saturating_add(approvals.len() as u64);
+                    PoolMessage::Approvals(approvals)
+                }
+                // PoC (white paper definition 53): the vote verifier counted
+                // copies of a leader's block commitment. Forward it if we
+                // are a relay, and tell the voting loop when enough relays
+                // have delivered it or the leader contradicted itself.
+                SigVerifiedBatch::BlockCommitments(updates) => {
+                    msgs_received = msgs_received.saturating_add(updates.len() as u64);
+                    for update in updates {
+                        if let Some(message) = update.forward {
+                            let _ = ctx.bls_sender.try_send(BLSOp::PushAxKeyMessages {
+                                messages: vec![message],
+                            });
+                        }
+                        if let Some(other) = update.conflicts_with {
+                            events.push(VotorEvent::ConflictingBlockCommitments(
+                                other,
+                                update.block,
+                            ));
+                        } else if update.ready {
+                            events.push(VotorEvent::BlockCommitment(update.block));
+                        }
+                    }
+                    continue;
+                }
             };
             let root_bank = ctx.sharable_banks.root();
+            Self::note_block_commitments(ctx, &root_bank, &msg, events);
             let (new_finalized_slot, mut new_certs_to_send) = Self::add_pool_msg(
                 &root_bank,
                 &ctx.cluster_info.id(),
@@ -838,6 +991,33 @@ mod tests {
     ///    forwarded via the BLS channel and a finalized event to be emitted.
     /// 2. A skip certificate is then sent for slot 3 and we verify it is
     ///    immediately forwarded via the BLS channel.
+    /// PoC (white paper 5.3): a block whose commitment is ready and that has
+    /// not arrived is fetched by its hash, after a short wait and not before.
+    #[test]
+    fn a_ready_commitment_starts_repair_of_a_missing_block() {
+        let test = TestContext::default();
+        let block = |slot| Block {
+            slot,
+            block_id: Hash::new_unique(),
+        };
+        let (late, fresh, rooted) = (block(5), block(6), block(0));
+        let long_ago = Instant::now() - 2 * COMMITMENT_REPAIR_DELAY;
+        let mut pending = std::collections::VecDeque::from([
+            (long_ago, rooted),
+            (long_ago, late),
+            (Instant::now(), fresh),
+        ]);
+        let before = COMMITMENT_REPAIRS_REQUESTED.load(Ordering::Relaxed);
+        ConsensusPoolService::process_commitment_repairs(&test.ctx, &mut pending).unwrap();
+        // The block at the root needs nothing; the one whose commitment has
+        // been ready for a while is requested; the fresh one waits.
+        let requested: Vec<_> = test._repair_event_receiver.try_iter().collect();
+        assert_eq!(requested, vec![RepairEvent::FetchBlock { block: late }]);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1, fresh);
+        assert!(COMMITMENT_REPAIRS_REQUESTED.load(Ordering::Relaxed) > before);
+    }
+
     #[test]
     fn test_receive_and_send_consensus_message() {
         agave_logger::setup();
@@ -864,6 +1044,7 @@ mod tests {
                 get_vote_payload_to_sign(notarize_vote, ctx.ctx.cluster_info.my_shred_version());
             let stake = rank_map.get_pubkey_stake_entry(my_rank).unwrap().stake;
             let vote_msg = VoteMessage {
+                ax: Vec::new(),
                 vote: notarize_vote,
                 signature: bls_keypair.sign(&vote_serialized).into(),
                 rank: my_rank as u16,
@@ -991,6 +1172,7 @@ mod tests {
         )
         .unwrap();
         let vote_message = VoteMessage {
+            ax: Vec::new(),
             vote,
             signature: bls_keypair
                 .sign(&get_vote_payload_to_sign(

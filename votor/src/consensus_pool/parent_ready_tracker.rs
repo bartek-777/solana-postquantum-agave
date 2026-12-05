@@ -111,7 +111,16 @@ impl ParentReadyTracker {
         block: Block,
         events: &mut Vec<VotorEvent>,
     ) {
-        if block.slot <= self.root {
+        // PoC (white paper 5.4): with approvals, a block can be finalized and
+        // become the root a moment before its strong cert arrives. That strong
+        // cert is still what makes the next leader window ready, so only
+        // certificates strictly below the root are ignored.
+        let stale = if super::APPROVAL_MESSAGES {
+            block.slot < self.root
+        } else {
+            block.slot <= self.root
+        };
+        if stale {
             return;
         }
 

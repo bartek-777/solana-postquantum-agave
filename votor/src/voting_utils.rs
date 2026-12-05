@@ -8,14 +8,14 @@ use {
     },
     agave_bls_sigverify::rewards::{RewardInput, rewards_wants_vote},
     agave_votor_messages::{
-        consensus_message::{BLS_KEYPAIR_DERIVE_SEED, VoteMessage},
+        consensus_message::VoteMessage,
         metric_types::ConsensusMetricsEventSender,
         vote::Vote,
-        wire::get_vote_payload_to_sign,
     },
     crossbeam_channel::{Sender, TrySendError},
-    solana_bls_signatures::{BlsError, keypair::Keypair as BLSKeypair},
+    solana_bls_signatures::keypair::Keypair as BLSKeypair,
     solana_clock::{Epoch, Slot},
+    solana_hash::Hash,
     solana_gossip::cluster_info::ClusterInfo,
     solana_keypair::Keypair,
     solana_ledger::leader_schedule_cache::LeaderScheduleCache,
@@ -25,7 +25,7 @@ use {
     solana_streamer::{evicting_sender::EvictingSender, streamer::ChannelSend},
     solana_transaction::Transaction,
     std::{
-        collections::{HashMap, hash_map::Entry},
+        collections::{BTreeMap, HashMap},
         sync::{Arc, RwLock},
     },
     thiserror::Error,
@@ -55,6 +55,8 @@ pub enum GenerateVoteTxResult {
     NoAuthorizedVoter(Pubkey, Epoch),
     // The vote account associated with given pubkey does not exist
     VoteAccountNotFound(Pubkey),
+    // PoC: no usable Ax one-time key for this vote
+    AxKeyUnavailable(agave_votor_messages::ax::SignError),
 
     // The following are the successful cases
     // Generated a vote transaction
@@ -74,7 +76,9 @@ impl GenerateVoteTxResult {
 
     pub fn is_invalid_config(&self) -> bool {
         match self {
-            Self::NoAuthorizedVoter(_, _) | Self::VoteAccountNotFound(_) => true,
+            Self::NoAuthorizedVoter(_, _)
+            | Self::VoteAccountNotFound(_)
+            | Self::AxKeyUnavailable(_) => true,
             Self::NonVoting
             | Self::HotSpare
             | Self::WaitForStartupVerification
@@ -86,7 +90,9 @@ impl GenerateVoteTxResult {
 
     pub fn is_transient_error(&self) -> bool {
         match self {
-            Self::NoAuthorizedVoter(_, _) | Self::VoteAccountNotFound(_) => false,
+            Self::NoAuthorizedVoter(_, _)
+            | Self::VoteAccountNotFound(_)
+            | Self::AxKeyUnavailable(_) => false,
             Self::NonVoting
             | Self::HotSpare
             | Self::WaitForStartupVerification
@@ -126,24 +132,256 @@ pub(crate) struct VotingContext {
     pub(crate) commitment_sender: Sender<CommitmentAggregationData>,
     pub(crate) wait_to_vote_slot: Option<u64>,
     pub(crate) sharable_banks: SharableBanks,
+    /// PoC: blocks the slot leader has committed to, by slot.
+    pub(crate) block_commitments: BTreeMap<Slot, Vec<Hash>>,
+    /// PoC: approvals this validator has sent, kept so they can be sent
+    /// again if the chain stalls (white paper 5.7, "Standstill").
+    pub(crate) own_approval_messages:
+        BTreeMap<Slot, Vec<agave_votor_messages::wire::VersionedWireConsensusMessage>>,
     pub(crate) consensus_metrics_sender: ConsensusMetricsEventSender,
 }
 
-fn get_or_insert_bls_keypair(
-    derived_bls_keypairs: &mut HashMap<Pubkey, Arc<BLSKeypair>>,
+/// PoC: one Ax signer per vote account in this process. The seed is derived
+/// from the authorized voter key, like the BLS key. The signer remembers
+/// which one-time keys it has used, so it must outlive individual votes.
+///
+/// Returns `None` if the vote account has no key table in `bank`: the key
+/// period length is read from there, and without a registered table nobody
+/// could verify the votes anyway.
+fn ax_signer_for(
+    vote_account_pubkey: &Pubkey,
     authorized_voter_keypair: &Keypair,
-) -> Result<Arc<BLSKeypair>, BlsError> {
-    let pubkey = authorized_voter_keypair.pubkey();
-    match derived_bls_keypairs.entry(pubkey) {
-        Entry::Occupied(e) => Ok(e.get().clone()),
-        Entry::Vacant(e) => {
-            let bls_keypair = Arc::new(BLSKeypair::derive_from_signer(
-                authorized_voter_keypair,
-                BLS_KEYPAIR_DERIVE_SEED,
-            )?);
-            e.insert(bls_keypair.clone());
-            Ok(bls_keypair)
+    bank: &Bank,
+) -> Option<Arc<agave_votor_messages::ax::VoteSigner>> {
+    use agave_votor_messages::ax;
+    let key = (*vote_account_pubkey, authorized_voter_keypair.pubkey());
+    let mut signers = AX_SIGNERS.lock().unwrap();
+    if let Some(signer) = signers.get(&key) {
+        return Some(signer.clone());
+    }
+    // The key period length is in the validator's key table account; a
+    // validator that joined after genesis has only that header there.
+    let period_slots = solana_runtime::ax_keys::key_period_slots(bank, vote_account_pubkey)?;
+    let first_table = solana_runtime::ax_keys::load_key_table(bank, vote_account_pubkey);
+    #[allow(unused_mut)]
+    let mut seed = ax::seed_from_voter_secret(
+        &authorized_voter_keypair.derive_secret(ax::AX_SEED_DERIVE_MESSAGE),
+    );
+    #[cfg(feature = "dev-context-only-utils")]
+    if ax_test_hooks::is_corrupted(vote_account_pubkey) {
+        // Tests only: this validator signs with keys nobody registered.
+        seed[0] ^= 0xff;
+    }
+    let signer = Arc::new(ax::new_signer(seed, vote_account_pubkey, period_slots));
+    // The one-time keys an earlier run of this validator used are read back
+    // before anything is signed. Without the journal a validator must not
+    // vote: it could not tell which keys are spent.
+    if let Some(dir) = AX_JOURNAL_DIRS.lock().unwrap().get(vote_account_pubkey) {
+        let path = dir.join(format!("ax-used-keys-{vote_account_pubkey}.bin"));
+        match signer.open_journal(&path) {
+            Ok(read) => warn!(
+                "ax: vote account {vote_account_pubkey}: {read} used one-time keys read from {}, \
+                 nothing is signed below slot {}",
+                path.display(),
+                signer.floor()
+            ),
+            Err(err) => {
+                error!(
+                    "ax: vote account {vote_account_pubkey} cannot vote: used-key journal {} is \
+                     unusable: {err}",
+                    path.display()
+                );
+                return None;
+            }
         }
+    }
+    // Our own first-period table, for proving our keys to outside verifiers
+    // (finalization proofs) without generating it a second time.
+    if let Some(first_table) = first_table {
+        signer.install_current_table(first_table);
+    }
+    signers.insert(key, signer.clone());
+    Some(signer)
+}
+
+/// Folder in which a vote account's used-key journal is kept, set by the
+/// validator before it starts voting (its ledger folder).
+static AX_JOURNAL_DIRS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<Pubkey, std::path::PathBuf>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// PoC: tells the vote signer of `vote_account` where to keep its record of
+/// used one-time keys across restarts.
+pub fn set_ax_journal_dir(vote_account: &Pubkey, dir: &std::path::Path) {
+    AX_JOURNAL_DIRS.lock().unwrap().insert(*vote_account, dir.to_path_buf());
+}
+
+type AxSigners = HashMap<(Pubkey, Pubkey), Arc<agave_votor_messages::ax::VoteSigner>>;
+static AX_SIGNERS: std::sync::LazyLock<std::sync::Mutex<AxSigners>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// PoC (white paper 5.4): signs an approval with this validator's Ax keys.
+/// Approvals carry no BLS signature. Returns `None` if the validator has no
+/// registered keys or the one-time key for this approval is already spent.
+pub(crate) fn create_approval_message(
+    approval: agave_votor_messages::approval::Approval,
+    context: &VotingContext,
+) -> Option<agave_votor_messages::wire::VersionedWireConsensusMessage> {
+    use agave_votor_messages::{ax, wire::VersionedWireConsensusMessage};
+    let bank = context.sharable_banks.root();
+    let signer = context
+        .authorized_voter_keypairs
+        .read()
+        .unwrap()
+        .iter()
+        .find_map(|keypair| ax_signer_for(&context.vote_account_pubkey, keypair, &bank))?;
+    let shred_version = context.cluster_info.my_shred_version();
+    match ax::sign_approval(&signer, approval, shred_version) {
+        Ok(proof) => {
+            // PoC (white paper 5.7): our own approval counts towards the
+            // compact finalization proofs this node can hand out.
+            if let Some(rank_map) = bank.get_rank_map(approval.slot())
+                && let Some((_, entry)) =
+                    rank_map.get_ranked_entry_for_node(&context.cluster_info.id())
+            {
+                ax::note_approval_for_finality_proof(
+                    &context.cluster_info.id(),
+                    &context.vote_account_pubkey,
+                    entry.stake.into(),
+                    rank_map.total_stake().into(),
+                    &approval,
+                    shred_version,
+                    &proof,
+                    |slot, key_index| signer.key_proof(slot, key_index),
+                );
+            }
+            Some(VersionedWireConsensusMessage::new_approval(
+                approval,
+                proof,
+                shred_version,
+            ))
+        }
+        Err(err) => {
+            warn!("Unable to sign {approval:?}: {err:?}");
+            None
+        }
+    }
+}
+
+/// PoC (white paper 5.2): the next key root this validator should commit on
+/// chain in a block it leads at `slot`: the earliest of the following
+/// `ax::KEY_ROOTS_AHEAD` key periods for which `is_committed` is false.
+/// `None` if all are committed, before the validator has voted once (its
+/// signer does not exist yet), or while the table is being generated.
+pub fn ax_key_root_to_commit(
+    vote_account_pubkey: &Pubkey,
+    slot: Slot,
+    is_committed: impl Fn(u64) -> bool,
+) -> Option<(u64, [u8; 24])> {
+    #[cfg(feature = "dev-context-only-utils")]
+    if ax_test_hooks::withholds_keys(vote_account_pubkey) {
+        return None;
+    }
+    // For trying out key roots committed by transaction (the key registry
+    // program): with this set a leader commits nothing in its own blocks.
+    static FOOTER_ROOTS_OFF: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("AX_DISABLE_FOOTER_KEY_ROOTS").is_some());
+    if *FOOTER_ROOTS_OFF {
+        return None;
+    }
+    let signer = AX_SIGNERS
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|((vote_account, _), signer)| {
+            (vote_account == vote_account_pubkey).then(|| signer.clone())
+        })?;
+    let (next_period, next_root) = signer.next_root(slot)?;
+    if !is_committed(next_period) {
+        return Some((next_period, next_root));
+    }
+    (next_period + 1..next_period + agave_votor_messages::ax::KEY_ROOTS_AHEAD)
+        .find(|period| !is_committed(*period))
+        .and_then(|period| Some((period, signer.future_root(period)?)))
+}
+
+/// PoC key rotation: once per slot, hands the voting service the next
+/// pieces of this validator's Ax key table for the next key period, so the
+/// other validators hold it before the period starts. Driven by voting,
+/// because every validator votes in every slot.
+fn send_ax_key_distribution(context: &VotingContext, slot: Slot) {
+    use agave_votor_messages::{ax, wire::VersionedWireConsensusMessage};
+    #[cfg(feature = "dev-context-only-utils")]
+    if ax_test_hooks::withholds_keys(&context.vote_account_pubkey) {
+        return;
+    }
+    let Some(signer) = AX_SIGNERS
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|((vote_account, _), signer)| {
+            (*vote_account == context.vote_account_pubkey).then(|| signer.clone())
+        })
+    else {
+        return;
+    };
+    let shred_version = context.cluster_info.my_shred_version();
+    let messages: Vec<_> = signer
+        .distribution(slot, ax::KEY_CHUNKS_PER_SLOT)
+        .into_iter()
+        .chain(signer.current_distribution(slot, ax::CURRENT_KEY_CHUNKS_PER_SLOT))
+        .map(|chunk| VersionedWireConsensusMessage::new_ax_key_chunk(chunk, shred_version))
+        .collect();
+    if !messages.is_empty() {
+        // The voting service drains this channel; losing a round only delays
+        // the hand-over, since every chunk is sent again on the next cycle.
+        let _ = context.bls_sender.try_send(BLSOp::PushAxKeyMessages { messages });
+    }
+}
+
+/// The Ax proof this validator attaches to `vote`; lets tests predict a
+/// validator's exact vote message.
+#[cfg(test)]
+pub(crate) fn expected_ax_proof(
+    vote_account_pubkey: &Pubkey,
+    authorized_voter_keypair: &Keypair,
+    vote: Vote,
+    shred_version: u16,
+    bank: &Bank,
+) -> Vec<u8> {
+    agave_votor_messages::ax::sign_vote(
+        &ax_signer_for(vote_account_pubkey, authorized_voter_keypair, bank).unwrap(),
+        vote,
+        shred_version,
+    )
+    .unwrap()
+}
+
+/// Test hooks for exercising Ax vote rejection in in-process clusters.
+#[cfg(feature = "dev-context-only-utils")]
+pub mod ax_test_hooks {
+    use {solana_pubkey::Pubkey, std::{collections::HashSet, sync::{LazyLock, Mutex}}};
+    static CORRUPTED: LazyLock<Mutex<HashSet<Pubkey>>> = LazyLock::new(Default::default);
+    static WITHHOLDING: LazyLock<Mutex<HashSet<Pubkey>>> = LazyLock::new(Default::default);
+
+    /// Makes the validator with this vote account never send its Ax keys for
+    /// later key periods, as if it were offline for key distribution.
+    pub fn withhold_keys(vote_account: Pubkey) {
+        WITHHOLDING.lock().unwrap().insert(vote_account);
+    }
+
+    pub(super) fn withholds_keys(vote_account: &Pubkey) -> bool {
+        WITHHOLDING.lock().unwrap().contains(vote_account)
+    }
+
+    /// Makes the validator with this vote account sign votes with an Ax seed
+    /// that does not match its registered key table. Call before it starts.
+    pub fn corrupt_signer(vote_account: Pubkey) {
+        CORRUPTED.lock().unwrap().insert(vote_account);
+    }
+
+    pub(super) fn is_corrupted(vote_account: &Pubkey) -> bool {
+        CORRUPTED.lock().unwrap().contains(vote_account)
     }
 }
 
@@ -179,7 +417,8 @@ pub fn generate_vote_tx(
     let BLSPubkeyStakeEntry {
         vote_account_pubkey: expected_vote_pubkey,
         node_pubkey: expected_node_pubkey,
-        bls_pubkey: expected_bls_pubkey,
+        // PoC: a fixed placeholder, the same for every validator.
+        bls_pubkey: _,
         stake,
     } = rank_map
         .get_pubkey_stake_entry(my_rank as usize)
@@ -201,29 +440,59 @@ pub fn generate_vote_tx(
         return GenerateVoteTxResult::HotSpare;
     }
 
-    let Some(bls_keypair) =
-        authorized_voter_keypairs
-            .read()
-            .unwrap()
-            .iter()
-            .find_map(|authorized_voter_keypair| {
-                let bls_keypair =
-                    get_or_insert_bls_keypair(derived_bls_keypairs, authorized_voter_keypair)
-                        .unwrap_or_else(|e| panic!("Failed to derive my own BLS keypair: {e}"));
-                (&bls_keypair.public == expected_bls_pubkey).then_some(bls_keypair)
-            })
+    // PoC: no BLS key is derived or compared. The key pair to vote with is
+    // the one the vote account names as its authorized voter for the vote's
+    // epoch; the one-time vote keys come from its secret.
+    let _ = derived_bls_keypairs;
+    let authorized_voter = bank.get_vote_account(&vote_account_pubkey).and_then(|account| {
+        account
+            .vote_state_view()
+            .get_authorized_voter(bank.epoch_schedule().get_epoch(vote.slot()))
+            .copied()
+    });
+    let Some(ax_signer) = authorized_voter_keypairs
+        .read()
+        .unwrap()
+        .iter()
+        .find(|keypair| Some(keypair.pubkey()) == authorized_voter)
+        .map(|keypair| ax_signer_for(&vote_account_pubkey, keypair, bank))
     else {
         warn!(
-            "No authorized voter keypair matches rank-map BLS key for vote account \
+            "No authorized voter keypair matches the authorized voter of vote account \
              {vote_account_pubkey}. Unable to vote"
         );
         return GenerateVoteTxResult::NonVoting;
     };
 
-    let vote_payload_to_sign = get_vote_payload_to_sign(vote, shred_version);
+    // PoC: every vote also carries an Ax (hash-based) proof. If the one-time
+    // key cannot be used (already spent on another message, or the slot is
+    // past the key table), the vote is not sent at all.
+    let Some(ax_signer) = ax_signer else {
+        return GenerateVoteTxResult::AxKeyUnavailable(
+            agave_votor_messages::ax::SignError::NotRegistered,
+        );
+    };
+    let ax = match agave_votor_messages::ax::sign_vote(&ax_signer, vote, shred_version) {
+        Ok(ax) => ax,
+        Err(err) => return GenerateVoteTxResult::AxKeyUnavailable(err),
+    };
+    // PoC (white paper 5.7): our own vote counts towards the finalization
+    // proofs this node can hand to outside verifiers.
+    agave_votor_messages::ax::note_vote_for_finality_proof(
+        &identity_keypair.pubkey(),
+        &vote_account_pubkey,
+        u64::from(*stake),
+        u64::from(rank_map.total_stake()),
+        &vote,
+        shred_version,
+        &ax,
+        |slot, key_index| ax_signer.key_proof(slot, key_index),
+    );
     GenerateVoteTxResult::Vote(VoteMessage {
+        ax,
         vote,
-        signature: bls_keypair.sign(&vote_payload_to_sign).into(),
+        // No BLS signature is made; the identity point fills the field.
+        signature: solana_bls_signatures::SignatureProjective::identity().into(),
         rank: my_rank,
         stake: *stake,
     })
@@ -251,7 +520,10 @@ fn create_vote_message(
         wait_to_vote_slot,
         &mut context.derived_bls_keypairs,
     ) {
-        GenerateVoteTxResult::Vote(vote_msg) => Ok(vote_msg),
+        GenerateVoteTxResult::Vote(vote_msg) => {
+            send_ax_key_distribution(context, vote.slot());
+            Ok(vote_msg)
+        }
         e => {
             if e.is_transient_error() {
                 Err(VoteError::TransientError(Box::new(e)))
@@ -370,7 +642,10 @@ mod tests {
     use {
         super::*,
         crate::vote_history_storage::NullVoteHistoryStorage,
-        agave_votor_messages::consensus_message::Block,
+        agave_votor_messages::{
+            consensus_message::{BLS_KEYPAIR_DERIVE_SEED, Block},
+            wire::get_vote_payload_to_sign,
+        },
         crossbeam_channel::{Receiver, bounded},
         solana_gossip::contact_info::ContactInfo,
         solana_hash::Hash,
@@ -393,10 +668,22 @@ mod tests {
         root_bank: &Bank,
     ) -> VoteMessage {
         let payload = get_vote_payload_to_sign(vote, ctx.cluster_info.my_shred_version());
-        let signature = my_bls_keypair.sign(&payload);
+        // Votes carry no BLS signature; the field holds the identity point.
+        let signature = if agave_votor_messages::ax::VOTES_CARRY_BLS {
+            my_bls_keypair.sign(&payload)
+        } else {
+            solana_bls_signatures::SignatureProjective::identity()
+        };
         let rank_map = root_bank.get_rank_map(vote.slot()).unwrap();
         let stake = rank_map.get_pubkey_stake_entry(0).unwrap().stake;
         VoteMessage {
+            ax: expected_ax_proof(
+                &ctx.vote_account_pubkey,
+                &ctx.authorized_voter_keypairs.read().unwrap()[0],
+                vote,
+                ctx.cluster_info.my_shred_version(),
+                root_bank,
+            ),
             vote,
             signature: signature.into(),
             rank: 0,
@@ -462,6 +749,8 @@ mod tests {
             commitment_sender,
             wait_to_vote_slot: None,
             sharable_banks,
+            block_commitments: Default::default(),
+            own_approval_messages: Default::default(),
             consensus_metrics_sender,
             leader_schedule,
         };

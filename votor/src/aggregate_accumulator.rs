@@ -185,8 +185,13 @@ impl AggregateAccumulator {
         self.stake
     }
 
+    /// True if nothing has been accumulated.
+    ///
+    /// PoC: this used to compare the aggregate signature with the identity
+    /// point. Votes no longer carry BLS signatures (white paper 5.4), so every
+    /// aggregate is the identity; emptiness is judged by who voted instead.
     fn is_identity(&self) -> bool {
-        self.signature == SignatureProjective::identity()
+        self.ranks.not_any()
     }
 }
 

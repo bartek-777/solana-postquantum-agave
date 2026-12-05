@@ -81,6 +81,25 @@ enum EventLoopError {
     SetIdentityError(#[from] VoteHistoryError),
 }
 
+/// PoC, after the Alpenglow white paper v1.2, section 5.3: a
+/// validator votes to notarize a block only once it holds the leader's block
+/// commitment, which is the leader's own Ax-signed notarization vote for that
+/// exact block. Block fragments are still signed with Ed25519, but that
+/// signature no longer decides whether a block can be notarized: a forged
+/// fragment signature cannot produce the commitment.
+///
+/// Differences from the paper: the commitment reaches validators through the
+/// all-to-all vote broadcast rather than through the block relays, fragments
+/// keep their Ed25519 signature as a spam filter (the paper replaces it with
+/// authenticated channels), and two conflicting commitments from one leader
+/// are not turned into an equivocation proof.
+pub const REQUIRE_LEADER_BLOCK_COMMITMENT: bool = true;
+
+/// PoC: times a validator in this process saw two conflicting block
+/// commitments from one leader for the same slot.
+pub static LEADER_EQUIVOCATIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) struct EventHandler {
     t_event_handler: JoinHandle<()>,
 }
@@ -283,6 +302,70 @@ impl EventHandler {
     ) -> Result<Vec<BLSOp>, EventLoopError> {
         let mut votes = vec![];
         match event {
+            // PoC (white paper 5.4): the pool recorded a weak cert; sign and
+            // broadcast our approval of it.
+            VotorEvent::BroadcastApproval(approval) => {
+                if let Some(message) = crate::voting_utils::create_approval_message(approval, vctx) {
+                    vctx.own_approval_messages
+                        .entry(approval.slot())
+                        .or_default()
+                        .push(message.clone());
+                    votes.push(BLSOp::PushAxKeyMessages {
+                        messages: vec![message],
+                    });
+                }
+            }
+
+            // PoC: the leader's block commitment arrived; a block that was
+            // waiting for it may now be voted on.
+            VotorEvent::BlockCommitment(block) => {
+                let block_ids = vctx.block_commitments.entry(block.slot).or_default();
+                if !block_ids.contains(&block.block_id) {
+                    block_ids.push(block.block_id);
+                }
+                // White paper v1.2, definition 53: two valid but conflicting
+                // block commitments are evidence that the leader equivocated;
+                // the validator gives up on the rest of that leader's window.
+                // (The two Ax-signed votes are the slashing evidence; nothing
+                // here stores or acts on it beyond skipping.)
+                let equivocated = block_ids.len() > 1;
+                let horizon = block.slot.saturating_sub(1_024);
+                vctx.block_commitments.retain(|slot, _| *slot >= horizon);
+                if equivocated {
+                    LEADER_EQUIVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    warn!(
+                        "{}: leader of slot {} committed to more than one block; skipping its \
+                         window",
+                        local_context.my_pubkey, block.slot
+                    );
+                    Self::try_skip_window(&local_context.my_pubkey, block.slot, vctx, &mut votes)?;
+                }
+                Self::check_pending_blocks(
+                    &local_context.my_pubkey,
+                    &mut local_context.pending_blocks,
+                    vctx,
+                    &mut votes,
+                )?;
+            }
+
+            // PoC (white paper definition 53): two valid commitments of one
+            // leader for different blocks of a slot, however many relays
+            // delivered each.
+            VotorEvent::ConflictingBlockCommitments(first, second) => {
+                let block_ids = vctx.block_commitments.entry(first.slot).or_default();
+                for block_id in [first.block_id, second.block_id] {
+                    if !block_ids.contains(&block_id) {
+                        block_ids.push(block_id);
+                    }
+                }
+                LEADER_EQUIVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                warn!(
+                    "{}: leader of slot {} committed to blocks {} and {}; skipping its window",
+                    local_context.my_pubkey, first.slot, first.block_id, second.block_id
+                );
+                Self::try_skip_window(&local_context.my_pubkey, first.slot, vctx, &mut votes)?;
+            }
+
             // Block has completed replay
             VotorEvent::Block(CompletedBlock { slot, bank }) => {
                 debug_assert!(bank.is_frozen());
@@ -515,6 +598,20 @@ impl EventHandler {
                     "{}: Standstill {highest_finalized_slot}",
                     local_context.my_pubkey
                 );
+                // PoC (white paper 5.7): with no certificates to exchange, a
+                // stalled node re-sends its own approvals along with its votes.
+                vctx.own_approval_messages = vctx
+                    .own_approval_messages
+                    .split_off(&highest_finalized_slot);
+                let approvals: Vec<_> = vctx
+                    .own_approval_messages
+                    .values()
+                    .flatten()
+                    .cloned()
+                    .collect();
+                if !approvals.is_empty() {
+                    votes.push(BLSOp::PushAxKeyMessages { messages: approvals });
+                }
                 // Record the highest finalized slot for dynamic timeout extension.
                 match local_context.standstill_slot {
                     Some(old_slot) => {
@@ -752,6 +849,15 @@ impl EventHandler {
             return Ok(false);
         }
 
+        // PoC (white paper 5.3): vote only for a block its leader has
+        // committed to with an Ax-signed notarization vote. Until that
+        // arrives the block stays pending and is checked again later.
+        if REQUIRE_LEADER_BLOCK_COMMITMENT
+            && !Self::has_block_commitment(my_pubkey, voting_context, slot, &block_id)
+        {
+            return Ok(false);
+        }
+
         if leader_slot_index(slot) == 0 || slot == 1 {
             if !voting_context
                 .vote_history
@@ -791,6 +897,26 @@ impl EventHandler {
         Self::try_final(my_pubkey, Block { slot, block_id }, voting_context, votes)?;
 
         Ok(true)
+    }
+
+    /// PoC: true if this validator leads `slot` (its own notarization vote is
+    /// the commitment) or has received the leader's commitment to this block.
+    fn has_block_commitment(
+        my_pubkey: &Pubkey,
+        voting_context: &VotingContext,
+        slot: Slot,
+        block_id: &Hash,
+    ) -> bool {
+        let root_bank = voting_context.sharable_banks.root();
+        let i_am_leader = voting_context
+            .leader_schedule
+            .slot_leader_at(slot, Some(&root_bank))
+            .is_some_and(|leader| leader.id == *my_pubkey);
+        i_am_leader
+            || voting_context
+                .block_commitments
+                .get(&slot)
+                .is_some_and(|block_ids| block_ids.contains(block_id))
     }
 
     /// Checks the pending blocks that have completed replay to see if they
@@ -1071,6 +1197,7 @@ mod tests {
         own_reward_aggregates_receiver: Receiver<RewardInput>,
         bank_forks: Arc<RwLock<BankForks>>,
         my_bls_keypair: BLSKeypair,
+        my_vote_keypair: Keypair,
         timer_manager: Arc<PlRwLock<TimerManager>>,
         leader_window_info_receiver: Receiver<LeaderWindowInfo>,
         highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
@@ -1162,6 +1289,7 @@ mod tests {
         let my_vote_keypair = validator_keypairs[my_index].vote_keypair.insecure_clone();
         let my_bls_keypair =
             BLSKeypair::derive_from_signer(&my_vote_keypair, BLS_KEYPAIR_DERIVE_SEED).unwrap();
+        let my_vote_keypair_for_expected_votes = my_vote_keypair.insecure_clone();
         let test_dir = TempDir::new().unwrap();
         let mut bank_test_config = BankTestConfig::default();
         bank_test_config.accounts_db_config.bank_hash_details_dir = test_dir.path().to_path_buf();
@@ -1225,6 +1353,8 @@ mod tests {
             cluster_info: cluster_info.clone(),
             identity_keypair: Arc::new(my_node_keypair.insecure_clone()),
             sharable_banks: bank_forks.read().unwrap().sharable_banks(),
+            block_commitments: Default::default(),
+            own_approval_messages: Default::default(),
             vote_history,
             bls_sender,
             commitment_sender,
@@ -1261,6 +1391,7 @@ mod tests {
             own_reward_aggregates_receiver: reward_aggregates_receiver,
             bank_forks,
             my_bls_keypair,
+            my_vote_keypair: my_vote_keypair_for_expected_votes,
             timer_manager,
             leader_window_info_receiver,
             drop_bank_receiver,
@@ -1305,7 +1436,28 @@ mod tests {
             self.bls_ops.append(&mut new_ops);
         }
 
+        /// Delivers a block the way a healthy cluster does: the leader's
+        /// block commitment has arrived, then the block finishes replay.
         fn send_block_event(&mut self, slot: Slot, bank: Arc<Bank>) {
+            let (block, _) = EventHandler::get_block_parent_block(&bank);
+            self.send_block_commitment_event(block);
+            self.send_block_event_without_commitment(slot, bank);
+        }
+
+        fn send_block_commitment_event(&mut self, block: Block) {
+            let mut new_ops = EventHandler::handle_event(
+                VotorEvent::BlockCommitment(block),
+                &self.timer_manager,
+                &self.shared_context,
+                &mut self.voting_context,
+                &self.root_context,
+                &mut self.local_context,
+            )
+            .unwrap();
+            self.bls_ops.append(&mut new_ops);
+        }
+
+        fn send_block_event_without_commitment(&mut self, slot: Slot, bank: Arc<Bank>) {
             let mut new_ops = EventHandler::handle_event(
                 VotorEvent::Block(CompletedBlock { slot, bank }),
                 &self.timer_manager,
@@ -1480,7 +1632,9 @@ mod tests {
                         found |= votes.len() != previous_len;
                         !votes.is_empty()
                     }
-                    BLSOp::PushCertificates { .. } | BLSOp::RefreshCertificates { .. } => true,
+                    BLSOp::PushCertificates { .. }
+                    | BLSOp::RefreshCertificates { .. }
+                    | BLSOp::PushAxKeyMessages { .. } => true,
                 });
                 assert!(found, "Did not find expected vote: {expected_message:?}");
             }
@@ -1489,11 +1643,23 @@ mod tests {
         fn expected_vote_message(&self, expected_vote: &Vote) -> VoteMessage {
             let payload =
                 get_vote_payload_to_sign(*expected_vote, self.cluster_info.my_shred_version());
-            let signature = SignatureAffine::from(self.my_bls_keypair.sign(&payload));
+            // Votes carry no BLS signature; the field holds the identity point.
+            let signature = if agave_votor_messages::ax::VOTES_CARRY_BLS {
+                SignatureAffine::from(self.my_bls_keypair.sign(&payload))
+            } else {
+                solana_bls_signatures::SignatureProjective::identity().into()
+            };
             let root_bank = self.bank_forks.read().unwrap().root_bank();
             let rank_map = root_bank.get_rank_map(expected_vote.slot()).unwrap();
             let stake = rank_map.get_pubkey_stake_entry(0).unwrap().stake;
             VoteMessage {
+                ax: crate::voting_utils::expected_ax_proof(
+                    &self.my_vote_keypair.pubkey(),
+                    &self.my_vote_keypair,
+                    *expected_vote,
+                    self.cluster_info.my_shred_version(),
+                    &root_bank,
+                ),
                 vote: *expected_vote,
                 rank: 0,
                 signature,
@@ -1516,7 +1682,9 @@ mod tests {
                     found |= votes.len() != previous_len;
                     !votes.is_empty()
                 }
-                BLSOp::PushCertificates { .. } | BLSOp::RefreshCertificates { .. } => true,
+                BLSOp::PushCertificates { .. }
+                | BLSOp::RefreshCertificates { .. }
+                | BLSOp::PushAxKeyMessages { .. } => true,
             });
             assert!(found, "Did not find expected vote: {expected_message:?}");
             // Also check own_vote_receiver
@@ -1561,11 +1729,19 @@ mod tests {
             assert_eq!(commitment.slot, expected_slot);
         }
 
+        /// The next op on the voting channel, skipping Ax key distribution,
+        /// which goes out alongside votes and is not what these tests check.
+        fn try_recv_vote_op(&mut self) -> Result<BLSOp, TryRecvError> {
+            loop {
+                match self.bls_receiver.try_recv() {
+                    Ok(BLSOp::PushAxKeyMessages { .. }) => continue,
+                    other => return other,
+                }
+            }
+        }
+
         fn check_no_vote_or_commitment(&mut self) {
-            assert_eq!(
-                self.bls_receiver.try_recv().err(),
-                Some(TryRecvError::Empty)
-            );
+            assert_eq!(self.try_recv_vote_op().err(), Some(TryRecvError::Empty));
             assert_eq!(
                 self.commitment_receiver.try_recv().err(),
                 Some(TryRecvError::Empty)
@@ -1626,6 +1802,124 @@ mod tests {
             self.send_set_identity_event();
             self.vote_history_storage.filename(&new_identity.pubkey())
         }
+    }
+
+    /// PoC (white paper 5.3): a replayed block is not voted on until the
+    /// leader's block commitment for exactly that block arrives.
+    #[test]
+    fn test_block_waits_for_leader_commitment() {
+        let mut test_context = setup();
+        let slot = 1;
+        test_context.send_parent_ready_event(slot, test_context.local_context.genesis_block);
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let bank1 = test_context.create_block_only(slot, root_bank);
+        let block = Block {
+            slot,
+            block_id: bank1.block_id().unwrap(),
+        };
+
+        // Replay finished, but the leader has not committed to the block.
+        test_context.send_block_event_without_commitment(slot, bank1);
+        test_context.check_no_vote_or_commitment();
+        assert!(test_context.local_context.pending_blocks.contains_key(&slot));
+
+        // A commitment for another slot does not help. (A conflicting one for
+        // this slot would be equivocation; see the test below.)
+        test_context.send_block_commitment_event(Block {
+            slot: slot + 1,
+            block_id: Hash::new_unique(),
+        });
+        test_context.check_no_vote_or_commitment();
+
+        // The matching commitment releases the vote.
+        test_context.send_block_commitment_event(block);
+        test_context.check_for_vote(&Vote::new_notarization_vote(block));
+        test_context.check_for_commitment(CommitmentType::Notarize, slot);
+        assert!(!test_context.local_context.pending_blocks.contains_key(&slot));
+    }
+
+    /// Definition 53: conflicting commitments from one leader make the
+    /// validator skip the rest of that leader's window.
+    #[test]
+    fn test_conflicting_block_commitments_skip_the_window() {
+        let mut test_context = setup();
+        let slot = 1;
+        test_context.send_parent_ready_event(slot, test_context.local_context.genesis_block);
+        let first = Block {
+            slot,
+            block_id: Hash::new_unique(),
+        };
+        test_context.send_block_commitment_event(first);
+        test_context.check_no_vote_or_commitment();
+        // The same commitment again is not equivocation.
+        test_context.send_block_commitment_event(first);
+        test_context.check_no_vote_or_commitment();
+
+        test_context.send_block_commitment_event(Block {
+            slot,
+            block_id: Hash::new_unique(),
+        });
+        // Slots 1 to 3 are the first leader window.
+        test_context.check_for_votes(&[
+            Vote::new_skip_vote(1),
+            Vote::new_skip_vote(2),
+            Vote::new_skip_vote(3),
+        ]);
+    }
+
+    /// Definition 53: the vote verifier found two valid commitments of one
+    /// leader before either had come through enough relays. That alone is
+    /// evidence of equivocation and skips the window.
+    #[test]
+    fn test_conflict_reported_by_the_verifier_skips_the_window() {
+        let mut test_context = setup();
+        let slot = 1;
+        test_context.send_parent_ready_event(slot, test_context.local_context.genesis_block);
+        let block = |_| Block {
+            slot,
+            block_id: Hash::new_unique(),
+        };
+        let mut new_ops = EventHandler::handle_event(
+            VotorEvent::ConflictingBlockCommitments(block(0), block(1)),
+            &test_context.timer_manager,
+            &test_context.shared_context,
+            &mut test_context.voting_context,
+            &test_context.root_context,
+            &mut test_context.local_context,
+        )
+        .unwrap();
+        test_context.bls_ops.append(&mut new_ops);
+        test_context.check_for_votes(&[
+            Vote::new_skip_vote(1),
+            Vote::new_skip_vote(2),
+            Vote::new_skip_vote(3),
+        ]);
+    }
+
+    /// PoC: without the leader's commitment the validator skips the slot on
+    /// timeout instead of ever notarizing the block.
+    #[test]
+    fn test_block_without_commitment_is_skipped_on_timeout() {
+        let mut test_context = setup();
+        let slot = 1;
+        test_context.send_parent_ready_event(slot, test_context.local_context.genesis_block);
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let bank1 = test_context.create_block_only(slot, root_bank);
+        test_context.send_block_event_without_commitment(slot, bank1);
+        test_context.check_no_vote_or_commitment();
+
+        test_context.send_timeout_event(slot);
+        test_context.check_for_vote(&Vote::new_skip_vote(slot));
     }
 
     #[test]
@@ -2289,7 +2583,7 @@ mod tests {
         test_context.check_no_own_vote();
         assert!(test_context.bls_ops.is_empty());
         assert_eq!(
-            test_context.bls_receiver.try_recv().err(),
+            test_context.try_recv_vote_op().err(),
             Some(TryRecvError::Empty)
         );
     }
@@ -2317,7 +2611,7 @@ mod tests {
 
         // There should be no votes but we should see commitments for hot spares
         assert_eq!(
-            test_context.bls_receiver.try_recv().err(),
+            test_context.try_recv_vote_op().err(),
             Some(TryRecvError::Empty)
         );
         test_context.check_for_commitment(CommitmentType::Notarize, 1);

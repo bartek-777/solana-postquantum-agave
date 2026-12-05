@@ -244,6 +244,8 @@ impl Votor {
             commitment_sender: commitment_sender.clone(),
             wait_to_vote_slot,
             sharable_banks: sharable_banks.clone(),
+            block_commitments: Default::default(),
+            own_approval_messages: Default::default(),
             consensus_metrics_sender,
         };
 

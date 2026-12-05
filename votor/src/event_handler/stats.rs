@@ -93,6 +93,8 @@ impl Default for EventHandlerStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StatsEvent {
     Block,
+    BlockCommitment,
+    BroadcastApproval,
     BlockNotarized,
     BlockNotarFallback,
     FirstShred,
@@ -111,6 +113,10 @@ impl StatsEvent {
     pub fn new(event: &VotorEvent) -> Self {
         match event {
             VotorEvent::Block(_) => StatsEvent::Block,
+            VotorEvent::BlockCommitment(_) | VotorEvent::ConflictingBlockCommitments(..) => {
+                StatsEvent::BlockCommitment
+            }
+            VotorEvent::BroadcastApproval(_) => StatsEvent::BroadcastApproval,
             VotorEvent::BlockNotarized(_) => StatsEvent::BlockNotarized,
             VotorEvent::BlockNotarFallback(_) => StatsEvent::BlockNotarFallback,
             VotorEvent::FirstShred(_) => StatsEvent::FirstShred,
@@ -198,7 +204,7 @@ impl EventHandlerStats {
                     entry.vote_skip = Some(Instant::now());
                 }
             }
-            BLSOp::RefreshVotes { .. } => (),
+            BLSOp::RefreshVotes { .. } | BLSOp::PushAxKeyMessages { .. } => (),
             _ => {
                 warn!("Unexpected BLS operation: {bls_op:?}");
             }

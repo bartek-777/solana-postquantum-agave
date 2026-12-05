@@ -10,6 +10,7 @@ pub mod common;
 pub mod consensus_metrics;
 pub mod consensus_pool;
 mod consensus_pool_service;
+pub use consensus_pool_service::COMMITMENT_REPAIRS_REQUESTED;
 pub mod event;
 mod event_handler;
 pub mod peer_list_updater;

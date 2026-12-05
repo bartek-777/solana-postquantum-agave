@@ -17,6 +17,7 @@ use {
             CertSignature, Certificate, CertificateType, FastFinalizeCert, FinalizeCert,
             GenesisCert, NotarCert,
         },
+        approval::Approval,
         consensus_message::Block,
         finalized_slot::FinalizedSlot,
         migration::MigrationStatus,
@@ -28,7 +29,11 @@ use {
         bank::Bank, epoch_stakes::BLSPubkeyToRankMap,
         validated_block_finalization::ValidatedBlockFinalizationCert,
     },
-    std::{collections::BTreeMap, sync::Arc},
+    solana_bls_signatures::Signature as BLSSignature,
+    std::{
+        collections::{BTreeMap, BTreeSet, HashMap},
+        sync::Arc,
+    },
     thiserror::Error,
 };
 
@@ -90,7 +95,50 @@ pub(crate) struct ConsensusPool {
     pending_safe_to_notar: Vec<Block>,
     /// The slot at which the state was last pruned.
     last_pruned_slot: Slot,
+    /// PoC (white paper 5.4): approvals seen, by slot. Per approval, the
+    /// stake of each rank that sent it.
+    approvals: BTreeMap<Slot, HashMap<Approval, HashMap<u16, u64>>>,
+    /// Certificates for which a strong cert is recorded (60% approvals).
+    strong_certs: BTreeSet<CertificateType>,
+    /// Weak certs recorded from approvals alone. They have no vote aggregate
+    /// behind them, so they must never be put in a block footer.
+    approval_derived_certs: BTreeSet<CertificateType>,
+    /// Approvals this node has broadcast.
+    own_approvals: BTreeSet<Approval>,
 }
+
+/// PoC, after the Alpenglow white paper v1.2, section 5.4: a
+/// certificate is something a node records for itself once it has seen enough
+/// individually signed votes, not something it takes from another node.
+///
+/// Certificates made by other nodes are BLS aggregates, which a quantum
+/// attacker could forge, so with this off they are ignored whether they come
+/// from the network, from block footers or from the blockstore. Finality then
+/// rests only on votes whose Ax proof this node checked itself.
+///
+/// Not implemented: the paper's approval messages, which let nodes that
+/// missed votes catch up. A node that falls behind here relies on the
+/// existing standstill re-broadcast of votes.
+pub const ACCEPT_CERTIFICATES_FROM_OTHER_NODES: bool = false;
+
+/// PoC, after the white paper v1.2, section 5.4, definitions 59 to
+/// 64: what the pool records from votes is a *weak cert*. Recording one
+/// makes the node broadcast a single-signer approval. Approvals from 20% of
+/// stake also record a weak cert, and approvals from 60% record a *strong
+/// cert*. Only strong certs emit ParentReady.
+pub const APPROVAL_MESSAGES: bool = true;
+
+/// PoC: approvals this process broadcast, weak certs it recorded from
+/// approvals alone, and strong certs it recorded.
+pub static APPROVALS_BROADCAST: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub static WEAK_CERTS_FROM_APPROVALS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub static STRONG_CERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// PoC: certificates from other nodes that were ignored, process-wide.
+pub static CERTIFICATES_IGNORED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 impl ConsensusPool {
     pub(crate) fn new(
@@ -115,6 +163,168 @@ impl ConsensusPool {
             generated_cert_types,
             pending_safe_to_notar: vec![],
             last_pruned_slot: 0,
+            approvals: BTreeMap::new(),
+            strong_certs: BTreeSet::new(),
+            approval_derived_certs: BTreeSet::new(),
+            own_approvals: BTreeSet::new(),
+        }
+    }
+
+    /// PoC (definition 62): a weak cert was just recorded, so this node
+    /// broadcasts the matching approval, once, and counts its own stake.
+    fn on_weak_cert(
+        &mut self,
+        root_bank: &Bank,
+        cert_type: CertificateType,
+        events: &mut Vec<VotorEvent>,
+    ) {
+        if !APPROVAL_MESSAGES {
+            return;
+        }
+        // Votes that fast-finalize a block also meet the notarization
+        // threshold, so a fast-finalization cert stands for a weak
+        // notarization cert here. (Agave records only the strongest cert when
+        // one batch of votes crosses several thresholds at once.)
+        let cert_type = match cert_type {
+            CertificateType::FinalizeFast(block) => CertificateType::Notarize(block),
+            other => other,
+        };
+        let Some(approval) = Approval::for_certificate(&cert_type) else {
+            return;
+        };
+        // A notarization approval already stands for the fallback one.
+        if let Approval::NotarizeFallback(block) = approval
+            && self.own_approvals.contains(&Approval::Notarize(block))
+        {
+            return;
+        }
+        if !self.own_approvals.insert(approval) {
+            return;
+        }
+        let Ok(rank_map) = get_rank_map(root_bank, approval.slot()) else {
+            return;
+        };
+        // An unstaked node has nothing to approve with.
+        let Some((rank, stake)) = rank_map
+            .get_ranked_entry_for_node(&self.cluster_info.id())
+            .map(|(rank, entry)| (rank, entry.stake.get()))
+        else {
+            return;
+        };
+        APPROVALS_BROADCAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        trace!("{}: approval: broadcasting {approval:?}", self.cluster_info.id());
+        events.push(VotorEvent::BroadcastApproval(approval));
+        self.add_approval(root_bank, approval, rank, stake, events);
+    }
+
+    /// True if a weak cert of `cert_type` is recorded, directly or through a
+    /// stronger cert for the same block that implies it.
+    fn has_weak_cert(&self, cert_type: &CertificateType) -> bool {
+        let has = |cert_type: CertificateType| self.completed_certificates.contains_key(&cert_type);
+        match cert_type {
+            CertificateType::Notarize(block) => {
+                has(*cert_type) || has(CertificateType::FinalizeFast(*block))
+            }
+            CertificateType::NotarizeFallback(block) => {
+                has(*cert_type)
+                    || has(CertificateType::Notarize(*block))
+                    || has(CertificateType::FinalizeFast(*block))
+            }
+            other => has(*other),
+        }
+    }
+
+    /// Stake that has approved `cert_type`. A notarization approval counts
+    /// towards the notarization-fallback cert of the same block too.
+    fn approval_stake(&self, cert_type: &CertificateType) -> u64 {
+        let tally = |approval: Approval| {
+            self.approvals
+                .get(&approval.slot())
+                .and_then(|by_approval| by_approval.get(&approval))
+        };
+        match cert_type {
+            CertificateType::Notarize(block) => tally(Approval::Notarize(*block))
+                .map_or(0, |ranks| ranks.values().sum()),
+            CertificateType::NotarizeFallback(block) => {
+                let mut ranks: HashMap<u16, u64> = HashMap::new();
+                for approval in [Approval::Notarize(*block), Approval::NotarizeFallback(*block)] {
+                    if let Some(tally) = tally(approval) {
+                        ranks.extend(tally.iter().map(|(rank, stake)| (*rank, *stake)));
+                    }
+                }
+                ranks.values().sum()
+            }
+            CertificateType::Skip(slot) => {
+                tally(Approval::Skip(*slot)).map_or(0, |ranks| ranks.values().sum())
+            }
+            _ => 0,
+        }
+    }
+
+    /// PoC (definitions 61 and 63): records an approval from the validator
+    /// with `rank`. Approvals from 20% of stake record a weak cert; approvals
+    /// from 60% record a strong cert, which is what lets the next leader's
+    /// window become ready (definition 64).
+    pub(crate) fn add_approval(
+        &mut self,
+        root_bank: &Bank,
+        approval: Approval,
+        rank: u16,
+        stake: u64,
+        events: &mut Vec<VotorEvent>,
+    ) {
+        if !APPROVAL_MESSAGES || approval.slot() < root_bank.slot() {
+            return;
+        }
+        let Ok(rank_map) = get_rank_map(root_bank, approval.slot()) else {
+            return;
+        };
+        let total_stake = u64::from(rank_map.total_stake());
+        let reaches = |stake: u64, percent: u128| {
+            u128::from(stake) * 100 >= u128::from(total_stake) * percent
+        };
+        let newly_counted = self
+            .approvals
+            .entry(approval.slot())
+            .or_default()
+            .entry(approval)
+            .or_default()
+            .insert(rank, stake)
+            .is_none();
+        if !newly_counted {
+            return;
+        }
+        trace!(
+            "{}: approval: counted rank {rank} for {approval:?}",
+            self.cluster_info.id()
+        );
+        for cert_type in approval.certificates() {
+            if reaches(self.approval_stake(&cert_type), 20) && !self.has_weak_cert(&cert_type) {
+                self.approval_derived_certs.insert(cert_type);
+                WEAK_CERTS_FROM_APPROVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let cert = Arc::new(Certificate {
+                    cert_type,
+                    // Placeholder: there is no vote aggregate behind this cert.
+                    signature: BLSSignature([0u8; solana_bls_signatures::BLS_SIGNATURE_AFFINE_SIZE]),
+                    bitmap: vec![],
+                });
+                // Records the weak cert, which also broadcasts our own approval.
+                self.insert_certificate(root_bank, cert, events);
+            }
+            if reaches(self.approval_stake(&cert_type), 60) && self.strong_certs.insert(cert_type) {
+                STRONG_CERTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                trace!("{}: approval: strong cert {cert_type:?}", self.cluster_info.id());
+                match cert_type {
+                    CertificateType::Notarize(block) | CertificateType::NotarizeFallback(block) => {
+                        self.parent_ready_tracker
+                            .add_new_notar_fallback_or_stronger(block, events)
+                    }
+                    CertificateType::Skip(slot) => {
+                        self.parent_ready_tracker.add_new_skip(slot, events)
+                    }
+                    _ => (),
+                }
+            }
         }
     }
 
@@ -145,17 +355,29 @@ impl ConsensusPool {
         );
         self.completed_certificates
             .insert(cert.cert_type, cert.clone());
+        // PoC (white paper 5.4): what is recorded here is a weak cert. With
+        // approvals on, it triggers our approval, and ParentReady comes only
+        // from strong certs (definition 64), so the tracker is not told here.
+        let parent_ready_from_weak_certs = !APPROVAL_MESSAGES;
         match cert.cert_type {
             CertificateType::NotarizeFallback(block) => {
                 events.push(VotorEvent::BlockNotarFallback(block));
-                self.parent_ready_tracker
-                    .add_new_notar_fallback_or_stronger(block, events);
+                if parent_ready_from_weak_certs {
+                    self.parent_ready_tracker
+                        .add_new_notar_fallback_or_stronger(block, events);
+                }
             }
-            CertificateType::Skip(slot) => self.parent_ready_tracker.add_new_skip(slot, events),
+            CertificateType::Skip(slot) => {
+                if parent_ready_from_weak_certs {
+                    self.parent_ready_tracker.add_new_skip(slot, events)
+                }
+            }
             CertificateType::Notarize(block) => {
                 events.push(VotorEvent::BlockNotarized(block));
-                self.parent_ready_tracker
-                    .add_new_notar_fallback_or_stronger(block, events);
+                if parent_ready_from_weak_certs {
+                    self.parent_ready_tracker
+                        .add_new_notar_fallback_or_stronger(block, events);
+                }
 
                 if let Some(finalize_cert) = self.get_finalize_cert(block.slot) {
                     // It's fine to set FastFinalization to false here, because
@@ -164,6 +386,7 @@ impl ConsensusPool {
                     if self
                         .highest_finalized_slot()
                         .is_none_or(|s| s < FinalizedSlot::Slow(block.slot))
+                        && !self.approval_derived_certs.contains(&cert.cert_type)
                     {
                         let notarize_cert = NotarCert {
                             block,
@@ -188,6 +411,9 @@ impl ConsensusPool {
                     if self
                         .highest_finalized_slot()
                         .is_none_or(|s| s < FinalizedSlot::Slow(slot))
+                        && !self
+                            .approval_derived_certs
+                            .contains(&CertificateType::Notarize(block))
                     {
                         let finalize_cert = FinalizeCert {
                             slot,
@@ -207,8 +433,10 @@ impl ConsensusPool {
             }
             CertificateType::FinalizeFast(block) => {
                 events.push(VotorEvent::Finalized(block, true));
-                self.parent_ready_tracker
-                    .add_new_notar_fallback_or_stronger(block, events);
+                if parent_ready_from_weak_certs {
+                    self.parent_ready_tracker
+                        .add_new_notar_fallback_or_stronger(block, events);
+                }
                 if self
                     .highest_finalized_slot()
                     .is_none_or(|s| s < FinalizedSlot::Fast(block.slot))
@@ -240,6 +468,7 @@ impl ConsensusPool {
                 self.parent_ready_tracker.add_genesis(block, events);
             }
         }
+        self.on_weak_cert(root_bank, cert.cert_type, events);
     }
 
     /// Adds the new vote the the consensus pool. If a new certificate is created
@@ -279,6 +508,18 @@ impl ConsensusPool {
                 new_certs
             }
             PoolMessage::Certificates(certs) => self.add_certs(root_bank, certs, events),
+            PoolMessage::Approvals(approvals) => {
+                for verified in approvals {
+                    self.add_approval(
+                        root_bank,
+                        verified.approval,
+                        verified.rank,
+                        verified.stake.get(),
+                        events,
+                    );
+                }
+                vec![]
+            }
         };
         // If we have a new highest finalized slot, return it
         let new_finalized_slot = if self.highest_finalized_slot() > current_highest_finalized_slot {
@@ -344,6 +585,11 @@ impl ConsensusPool {
         events: &mut Vec<VotorEvent>,
     ) -> Vec<Arc<Certificate>> {
         let mut new_certs = vec![];
+        if !ACCEPT_CERTIFICATES_FROM_OTHER_NODES {
+            let ignored = certs.into_iter().count() as u64;
+            CERTIFICATES_IGNORED.fetch_add(ignored, std::sync::atomic::Ordering::Relaxed);
+            return new_certs;
+        }
         for cert in certs {
             self.stats.incoming_certs = self.stats.incoming_certs.saturating_add(1);
             let cert_type = &cert.cert_type;
@@ -531,6 +777,12 @@ impl ConsensusPool {
         self.parent_ready_tracker.set_root(root_slot);
         self.pending_safe_to_notar
             .retain(|block| block.slot >= root_slot);
+        self.approvals = self.approvals.split_off(&root_slot);
+        self.strong_certs.retain(|cert| cert.slot() >= root_slot);
+        self.approval_derived_certs
+            .retain(|cert| cert.slot() >= root_slot);
+        self.own_approvals
+            .retain(|approval| approval.slot() >= root_slot);
         self.last_pruned_slot = root_slot;
     }
 
@@ -712,6 +964,21 @@ mod tests {
                     let new_certs = self.pool.add_certs(&bank, certs, &mut events);
                     (new_certs, events)
                 }
+                // Block commitments are handled by the pool service, not the pool.
+                SigVerifiedBatch::BlockCommitments(_) => (vec![], vec![]),
+                SigVerifiedBatch::Approvals(approvals) => {
+                    let mut events = vec![];
+                    for verified in approvals {
+                        self.pool.add_approval(
+                            &bank,
+                            verified.approval,
+                            verified.rank,
+                            verified.stake.get(),
+                            &mut events,
+                        );
+                    }
+                    (vec![], events)
+                }
             };
             // If we have a new highest finalized slot, return it
             let new_finalized_slot =
@@ -748,6 +1015,7 @@ mod tests {
             let payload = get_vote_payload_to_sign(vote, self.pool.cluster_info.my_shred_version());
             let signature = SignatureAffine::from(bls_keypair.sign(&payload));
             VoteMessage {
+                ax: Vec::new(),
                 vote,
                 signature,
                 rank,
@@ -806,6 +1074,7 @@ mod tests {
         let payload = get_vote_payload_to_sign(*vote, shred_version);
         let signature = SignatureAffine::from(bls_keypair.sign(&payload));
         let msg = VoteMessage {
+            ax: Vec::new(),
             vote: *vote,
             signature,
             rank,
@@ -1203,6 +1472,159 @@ mod tests {
             CertificateType::FinalizeFast(block),
             Vote::new_notarization_vote(block),
         );
+    }
+
+    /// Feeds approvals for `approval` rank by rank and checks, after each,
+    /// that the weak cert exists exactly when 20% of stake approved and the
+    /// strong cert exactly when 60% did (white paper definitions 61 and 63).
+    fn check_approval_thresholds(approval: Approval, cert_type: CertificateType) {
+        let mut ctx = TestContext::new();
+        let bank = ctx.bank_forks.read().unwrap().root_bank();
+        let rank_map = bank.get_rank_map(approval.slot()).unwrap();
+        let total = u128::from(u64::from(rank_map.total_stake()));
+        let mut events = vec![];
+        let (mut saw_weak_only, mut saw_strong) = (false, false);
+        for rank in 0..rank_map.len() {
+            let stake = rank_map.get_pubkey_stake_entry(rank).unwrap().stake.get();
+            ctx.pool
+                .add_approval(&bank, approval, rank as u16, stake, &mut events);
+            let approved = u128::from(ctx.pool.approval_stake(&cert_type));
+            let weak = ctx.pool.has_weak_cert(&cert_type);
+            let strong = ctx.pool.strong_certs.contains(&cert_type);
+            assert_eq!(weak, approved * 100 >= total * 20, "weak cert at {approved}/{total}");
+            assert_eq!(strong, approved * 100 >= total * 60, "strong cert at {approved}/{total}");
+            saw_weak_only |= weak && !strong;
+            saw_strong |= strong;
+            // The same approval again changes nothing.
+            ctx.pool
+                .add_approval(&bank, approval, rank as u16, stake, &mut events);
+            assert_eq!(u128::from(ctx.pool.approval_stake(&cert_type)), approved);
+        }
+        assert!(saw_weak_only && saw_strong);
+        // The weak cert recorded from approvals has no vote aggregate behind
+        // it. (A fallback cert implied by a notarization cert is not stored
+        // separately, so check the approval's own certificate.)
+        assert!(ctx
+            .pool
+            .approval_derived_certs
+            .contains(&approval.certificates()[0]));
+    }
+
+    #[test]
+    fn test_approvals_record_weak_then_strong_certs() {
+        let block = Block::new_unique(5);
+        check_approval_thresholds(Approval::Skip(5), CertificateType::Skip(5));
+        check_approval_thresholds(Approval::Notarize(block), CertificateType::Notarize(block));
+        check_approval_thresholds(
+            Approval::NotarizeFallback(block),
+            CertificateType::NotarizeFallback(block),
+        );
+        // A notarization approval also stands for the fallback cert.
+        check_approval_thresholds(
+            Approval::Notarize(block),
+            CertificateType::NotarizeFallback(block),
+        );
+    }
+
+    #[test]
+    fn test_fallback_approvals_do_not_count_as_notarization_approvals() {
+        let mut ctx = TestContext::new();
+        let bank = ctx.bank_forks.read().unwrap().root_bank();
+        let block = Block::new_unique(5);
+        let rank_map = bank.get_rank_map(5).unwrap();
+        let mut events = vec![];
+        for rank in 0..rank_map.len() {
+            let stake = rank_map.get_pubkey_stake_entry(rank).unwrap().stake.get();
+            ctx.pool.add_approval(
+                &bank,
+                Approval::NotarizeFallback(block),
+                rank as u16,
+                stake,
+                &mut events,
+            );
+        }
+        assert!(ctx.pool.strong_certs.contains(&CertificateType::NotarizeFallback(block)));
+        assert!(!ctx.pool.strong_certs.contains(&CertificateType::Notarize(block)));
+        assert!(!ctx
+            .pool
+            .completed_certificates
+            .contains_key(&CertificateType::Notarize(block)));
+    }
+
+    /// Definition 64: a weak cert alone does not make the next leader window
+    /// ready; the strong cert does.
+    #[test]
+    fn test_parent_ready_comes_from_strong_certs_only() {
+        let mut ctx = TestContext::new();
+        let bank = ctx.bank_forks.read().unwrap().root_bank();
+        // Slot 3 is the last slot of the first leader window.
+        let block = Block::new_unique(3);
+        let is_parent_ready = |events: &[VotorEvent]| {
+            events.iter().any(|event| {
+                matches!(event, VotorEvent::ParentReady { slot: 4, parent_block } if *parent_block == block)
+            })
+        };
+        // A weak cert, as recorded when enough votes were seen.
+        let mut events = vec![];
+        let cert = Arc::new(Certificate {
+            cert_type: CertificateType::NotarizeFallback(block),
+            signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
+            bitmap: vec![],
+        });
+        ctx.pool.insert_certificate(&bank, cert, &mut events);
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, VotorEvent::BlockNotarFallback(b) if *b == block)));
+        assert!(!is_parent_ready(&events));
+
+        let rank_map = bank.get_rank_map(3).unwrap();
+        let mut events = vec![];
+        for rank in 0..rank_map.len() {
+            let stake = rank_map.get_pubkey_stake_entry(rank).unwrap().stake.get();
+            ctx.pool.add_approval(
+                &bank,
+                Approval::NotarizeFallback(block),
+                rank as u16,
+                stake,
+                &mut events,
+            );
+            let strong = ctx
+                .pool
+                .strong_certs
+                .contains(&CertificateType::NotarizeFallback(block));
+            assert_eq!(is_parent_ready(&events), strong);
+        }
+        assert!(is_parent_ready(&events));
+    }
+
+    /// When one batch of votes takes a block straight to fast finalization,
+    /// the pool records only that cert. The notarization approval must still
+    /// go out, or the next leader window would never become ready.
+    #[test]
+    fn test_fast_finalization_cert_triggers_notarization_approval() {
+        let mut ctx = TestContext::new();
+        let bank = ctx.bank_forks.read().unwrap().root_bank();
+        let block = Block::new_unique(3);
+        let mut events = vec![];
+        let cert = Arc::new(Certificate {
+            cert_type: CertificateType::FinalizeFast(block),
+            signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
+            bitmap: vec![],
+        });
+        // Record it the way the pool does, without building a footer
+        // certificate from the made-up signature.
+        ctx.pool
+            .completed_certificates
+            .insert(cert.cert_type, cert.clone());
+        ctx.pool.on_weak_cert(&bank, cert.cert_type, &mut events);
+        assert!(ctx.pool.own_approvals.contains(&Approval::Notarize(block)));
+        assert!(ctx.pool.has_weak_cert(&CertificateType::Notarize(block)));
+        assert!(ctx.pool.has_weak_cert(&CertificateType::NotarizeFallback(block)));
+        // No placeholder notarization cert was invented.
+        assert!(!ctx
+            .pool
+            .completed_certificates
+            .contains_key(&CertificateType::Notarize(block)));
     }
 
     #[test]

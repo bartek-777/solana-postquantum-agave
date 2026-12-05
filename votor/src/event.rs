@@ -39,6 +39,20 @@ pub enum VotorEvent {
     /// The block has received a notarization certificate
     BlockNotarized(Block),
 
+    /// PoC, after the Alpenglow white paper v1.2, section 5.3: the
+    /// slot's leader has committed to this block. The commitment is the
+    /// leader's own notarization vote, which carries its Ax signature.
+    BlockCommitment(Block),
+
+    /// PoC (white paper definition 53): the leader of a slot committed to
+    /// two different blocks. Evidence of equivocation; the validator gives
+    /// up on that leader's window.
+    ConflictingBlockCommitments(Block, Block),
+
+    /// PoC (white paper 5.4, definition 62): the pool recorded a weak cert,
+    /// so this validator must sign and broadcast the matching approval.
+    BroadcastApproval(agave_votor_messages::approval::Approval),
+
     /// The block has received a notar-fallback certificate
     BlockNotarFallback(Block),
 
@@ -101,6 +115,17 @@ impl VotorEvent {
                 slot: s,
                 block_id: _,
             })
+            | VotorEvent::BlockCommitment(Block {
+                slot: s,
+                block_id: _,
+            })
+            | VotorEvent::ConflictingBlockCommitments(
+                Block {
+                    slot: s,
+                    block_id: _,
+                },
+                _,
+            )
             | VotorEvent::BlockNotarFallback(Block {
                 slot: s,
                 block_id: _,
@@ -109,6 +134,9 @@ impl VotorEvent {
                 slot: s,
                 parent_block: _,
             } => s <= &root,
+            // An approval for the root slot itself is still needed: other nodes
+            // wait for it before the next leader window becomes ready.
+            VotorEvent::BroadcastApproval(approval) => approval.slot() < root,
             VotorEvent::Standstill(s) => s < &root,
             VotorEvent::ProduceWindow(info) => info.start_slot <= root,
             VotorEvent::SetIdentity => false,
