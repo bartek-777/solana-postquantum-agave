@@ -9,6 +9,10 @@ use {
     solana_bls_signatures::Signature as BLSSignature,
 };
 
+/// Placeholder for the BLS signature votes no longer carry.
+const NO_BLS_SIGNATURE: BLSSignature =
+    BLSSignature([0u8; solana_bls_signatures::BLS_SIGNATURE_AFFINE_SIZE]);
+
 /// An unverified vote message.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct UnverifiedVoteMessage {
@@ -16,6 +20,8 @@ pub struct UnverifiedVoteMessage {
     pub vote: Vote,
     /// The signature
     pub signature: BLSSignature,
+    /// PoC: the Ax proof that came with the vote; see [`crate::ax`].
+    pub ax: Vec<u8>,
     /// the shred version
     pub shred_version: u16,
 }
@@ -82,6 +88,13 @@ pub enum DecodedWireConsensusMessage {
     Vote(UnverifiedVoteMessage),
     /// Decoded to a certificate
     Certificate(UnverifiedCertificate),
+    /// PoC: one chunk of the sender's next Ax key table
+    AxKeyChunk(crate::ax::Chunk),
+    /// PoC: an approval from the sender
+    Approval(crate::approval::UnverifiedApproval),
+    /// PoC: the slot leader's block commitment (its notarization vote),
+    /// forwarded by the sender acting as a relay
+    BlockCommitment(UnverifiedVoteMessage),
 }
 
 impl DecodedWireConsensusMessage {
@@ -89,34 +102,64 @@ impl DecodedWireConsensusMessage {
     pub fn new(msg: VersionedWireConsensusMessage) -> Self {
         let VersionedWireConsensusMessage::V1(msg) = msg;
         match msg.kind {
+            WireConsensusMessageKind::Approval(a) => Self::Approval(crate::approval::UnverifiedApproval {
+                approval: a.approval,
+                ax: a.ax,
+                shred_version: msg.shred_version,
+            }),
+            WireConsensusMessageKind::BlockCommitment(c) => {
+                Self::BlockCommitment(UnverifiedVoteMessage {
+                    ax: c.ax,
+                    vote: Vote::new_notarization_vote(c.block),
+                    signature: NO_BLS_SIGNATURE,
+                    shred_version: msg.shred_version,
+                })
+            }
+            WireConsensusMessageKind::AxKeyChunk(c) => Self::AxKeyChunk(crate::ax::Chunk {
+                period: c.period,
+                index: c.index,
+                data: c.data,
+                // A path that is not a whole number of nodes fails verification later.
+                path: c
+                    .path
+                    .chunks_exact(24)
+                    .map(|node| node.try_into().unwrap())
+                    .collect(),
+            }),
             WireConsensusMessageKind::NotarVote(v) => Self::Vote(UnverifiedVoteMessage {
+                ax: v.signature.ax,
                 vote: Vote::new_notarization_vote(v.block),
-                signature: v.signature.signature,
+                signature: NO_BLS_SIGNATURE,
                 shred_version: msg.shred_version,
             }),
             WireConsensusMessageKind::NotarFallbackVote(v) => Self::Vote(UnverifiedVoteMessage {
+                ax: v.signature.ax,
                 vote: Vote::new_notarization_fallback_vote(v.block),
-                signature: v.signature.signature,
+                signature: NO_BLS_SIGNATURE,
                 shred_version: msg.shred_version,
             }),
             WireConsensusMessageKind::FinalizeVote(v) => Self::Vote(UnverifiedVoteMessage {
+                ax: v.signature.ax,
                 vote: Vote::new_finalization_vote(v.slot),
-                signature: v.signature.signature,
+                signature: NO_BLS_SIGNATURE,
                 shred_version: msg.shred_version,
             }),
             WireConsensusMessageKind::SkipVote(v) => Self::Vote(UnverifiedVoteMessage {
+                ax: v.signature.ax,
                 vote: Vote::new_skip_vote(v.slot),
-                signature: v.signature.signature,
+                signature: NO_BLS_SIGNATURE,
                 shred_version: msg.shred_version,
             }),
             WireConsensusMessageKind::SkipFallbackVote(v) => Self::Vote(UnverifiedVoteMessage {
+                ax: v.signature.ax,
                 vote: Vote::new_skip_fallback_vote(v.slot),
-                signature: v.signature.signature,
+                signature: NO_BLS_SIGNATURE,
                 shred_version: msg.shred_version,
             }),
             WireConsensusMessageKind::GenesisVote(v) => Self::Vote(UnverifiedVoteMessage {
+                ax: v.signature.ax,
                 vote: Vote::new_genesis_vote(v.block),
-                signature: v.signature.signature,
+                signature: NO_BLS_SIGNATURE,
                 shred_version: msg.shred_version,
             }),
 
@@ -177,11 +220,15 @@ impl DecodedWireConsensusMessage {
         }
     }
 
-    /// returns the shred version
-    pub fn shred_version(&self) -> u16 {
+    /// returns the shred version carried by votes and certificates. Key
+    /// messages do not keep it once decoding has checked it.
+    pub fn shred_version(&self) -> Option<u16> {
         match self {
-            Self::Vote(v) => v.shred_version,
-            Self::Certificate(c) => c.shred_version,
+            Self::Vote(v) => Some(v.shred_version),
+            Self::Certificate(c) => Some(c.shred_version),
+            Self::AxKeyChunk(_) => None,
+            Self::Approval(a) => Some(a.shred_version),
+            Self::BlockCommitment(c) => Some(c.shred_version),
         }
     }
 }

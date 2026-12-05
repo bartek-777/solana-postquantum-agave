@@ -72,21 +72,17 @@ pod_wrapper! {
     unsafe struct PodBLSSignature(BLSSignature);
 }
 
-#[cfg_attr(feature = "frozen-abi", derive(StableAbi, StableAbiSample))]
+/// PoC: a vote's signature on the wire is its Ax proof (one-time key index,
+/// then a 952-byte signature or a 24-byte revealed secret). There is no BLS
+/// signature; see [`crate::ax::VOTES_CARRY_BLS`].
 #[derive(Clone, Debug, Hash, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub(crate) struct WireVoteSignature {
-    #[cfg_attr(
-        feature = "frozen-abi",
-        stable_abi_sample(with = "sample_bls_signature(rng)")
-    )]
-    #[wincode(with = "PodBLSSignature")]
-    pub(crate) signature: BLSSignature,
+    pub(crate) ax: Vec<u8>,
 }
 
 impl From<VoteMessage> for WireVoteSignature {
     fn from(msg: VoteMessage) -> Self {
-        let signature = BLSSignature::from(msg.signature);
-        Self { signature }
+        Self { ax: msg.ax }
     }
 }
 
@@ -147,6 +143,33 @@ pub struct WireBlockCertMessage {
     pub signature: WireCertSignature,
 }
 
+/// PoC: one piece of a validator's Ax key table for the next key period,
+/// with its Merkle path (24-byte nodes, concatenated) to the announced root.
+#[derive(Debug, Clone, Hash, PartialEq, Eq, SchemaWrite, SchemaRead)]
+pub(crate) struct WireAxKeyChunk {
+    pub(crate) period: u64,
+    pub(crate) index: u32,
+    pub(crate) data: Vec<u8>,
+    pub(crate) path: Vec<u8>,
+}
+
+/// PoC: a single-signer approval (white paper section 5.4) with its Ax proof.
+/// Approvals carry no BLS signature.
+#[derive(Debug, Clone, Hash, PartialEq, Eq, SchemaWrite, SchemaRead)]
+pub(crate) struct WireApproval {
+    pub(crate) approval: crate::approval::Approval,
+    pub(crate) ax: Vec<u8>,
+}
+
+/// PoC (white paper definition 53): the slot leader's block commitment, its
+/// notarization vote for `block` with the Ax proof, forwarded by a relay.
+/// The signer is not the sender but the leader of `block.slot`.
+#[derive(Debug, Clone, Hash, PartialEq, Eq, SchemaWrite, SchemaRead)]
+pub(crate) struct WireBlockCommitment {
+    pub(crate) block: Block,
+    pub(crate) ax: Vec<u8>,
+}
+
 #[cfg_attr(feature = "frozen-abi", derive(StableAbi, StableAbiSample))]
 #[derive(Debug, Clone, Hash, PartialEq, Eq, SchemaWrite, SchemaRead)]
 #[wincode(tag_encoding = "u8")]
@@ -176,6 +199,13 @@ pub(crate) enum WireConsensusMessageKind {
     SkipCert(WireSlotCertMessage),
     #[wincode(tag = 12)]
     GenesisCert(WireBlockCertMessage),
+
+    #[wincode(tag = 14)]
+    AxKeyChunk(WireAxKeyChunk),
+    #[wincode(tag = 15)]
+    Approval(WireApproval),
+    #[wincode(tag = 16)]
+    BlockCommitment(WireBlockCommitment),
 }
 
 impl WireConsensusMessageKind {
@@ -250,6 +280,10 @@ impl WireConsensusMessageKind {
             | Self::FastFinalizeCert(c)
             | Self::NotarFallbackCert(c) => c.block.slot,
             Self::FinalizeCert(c) | Self::SkipCert(c) => c.slot,
+            // Key messages belong to a key period, not a slot.
+            Self::AxKeyChunk(_) => 0,
+            Self::Approval(a) => a.approval.slot(),
+            Self::BlockCommitment(c) => c.block.slot,
         }
     }
 }
@@ -399,6 +433,35 @@ impl VersionedWireConsensusMessage {
     pub fn new_from_cert(cert: Certificate, shred_version: u16) -> Self {
         let v1 = WireConsensusMessageV1::new_from_cert(cert, shred_version);
         Self::V1(v1)
+    }
+
+    /// PoC: wraps the leader's block commitment for forwarding by a relay.
+    pub fn new_block_commitment(block: Block, ax: Vec<u8>, shred_version: u16) -> Self {
+        Self::V1(WireConsensusMessageV1 {
+            kind: WireConsensusMessageKind::BlockCommitment(WireBlockCommitment { block, ax }),
+            shred_version,
+        })
+    }
+
+    /// PoC: wraps a signed approval for sending.
+    pub fn new_approval(approval: crate::approval::Approval, ax: Vec<u8>, shred_version: u16) -> Self {
+        Self::V1(WireConsensusMessageV1 {
+            kind: WireConsensusMessageKind::Approval(WireApproval { approval, ax }),
+            shred_version,
+        })
+    }
+
+    /// PoC: wraps one chunk of an Ax key table for sending.
+    pub fn new_ax_key_chunk(chunk: crate::ax::Chunk, shred_version: u16) -> Self {
+        Self::V1(WireConsensusMessageV1 {
+            kind: WireConsensusMessageKind::AxKeyChunk(WireAxKeyChunk {
+                period: chunk.period,
+                index: chunk.index,
+                data: chunk.data,
+                path: chunk.path.concat(),
+            }),
+            shred_version,
+        })
     }
 
     /// Returns the slot on the message.

@@ -18,6 +18,25 @@ pub enum SigVerifiedBatch {
     Votes(Vec<VoteAggregate>),
     /// Batch of certs.
     Certificates(Vec<Certificate>),
+    /// PoC: batch of approvals whose Ax signatures were verified.
+    Approvals(Vec<crate::approval::VerifiedApproval>),
+    /// PoC: news about slot leaders' block commitments.
+    BlockCommitments(Vec<BlockCommitmentUpdate>),
+}
+
+/// PoC (white paper definition 53): what a verified copy of a slot leader's
+/// block commitment changed for this node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockCommitmentUpdate {
+    /// The block the leader committed to.
+    pub block: crate::consensus_message::Block,
+    /// Enough relays have now delivered this commitment.
+    pub ready: bool,
+    /// The leader also committed to this other block of the same slot.
+    pub conflicts_with: Option<crate::consensus_message::Block>,
+    /// This node is a relay for the slot and has not yet forwarded the
+    /// commitment: the message to send to everyone.
+    pub forward: Option<crate::wire::VersionedWireConsensusMessage>,
 }
 
 impl SigVerifiedBatch {
@@ -26,6 +45,8 @@ impl SigVerifiedBatch {
         match self {
             Self::Votes(aggregates) => aggregates.len(),
             Self::Certificates(certs) => certs.len(),
+            Self::Approvals(approvals) => approvals.len(),
+            Self::BlockCommitments(updates) => updates.len(),
         }
     }
 
@@ -34,6 +55,8 @@ impl SigVerifiedBatch {
         match self {
             Self::Votes(aggregates) => aggregates.is_empty(),
             Self::Certificates(certs) => certs.is_empty(),
+            Self::Approvals(approvals) => approvals.is_empty(),
+            Self::BlockCommitments(updates) => updates.is_empty(),
         }
     }
 }

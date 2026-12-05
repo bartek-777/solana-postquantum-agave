@@ -9,6 +9,8 @@ use {
     std::{collections::HashMap, sync::Arc},
 };
 
+pub mod approval;
+pub mod ax;
 pub mod certificate;
 pub mod consensus_message;
 pub mod finalized_slot;

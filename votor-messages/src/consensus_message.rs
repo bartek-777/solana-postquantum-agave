@@ -71,6 +71,10 @@ pub struct VoteMessage {
     pub vote: Vote,
     /// The signature.
     pub signature: SignatureAffine,
+    /// PoC: the Ax (hash-based, post-quantum) proof for this vote: one-time
+    /// key index followed by the signature. Present on a validator's own
+    /// outgoing votes; empty once a received vote has been verified.
+    pub ax: Vec<u8>,
     /// The rank of the validator.
     pub rank: u16,
     /// The stake of the validator
@@ -96,6 +100,7 @@ impl ConsensusMessage {
         stake: NonZero<u64>,
     ) -> Self {
         Self::Vote(VoteMessage {
+            ax: Vec::new(),
             vote,
             signature,
             rank,
