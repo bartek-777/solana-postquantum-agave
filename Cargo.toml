@@ -4,6 +4,7 @@ members = [
     "account-decoder-client-types",
     "accounts-cluster-bench",
     "accounts-db",
+    "ax-sig",
     "accounts-db/store-histogram",
     "banking-stage-ingress-types",
     "banks-client",
@@ -181,6 +182,7 @@ agave-io-uring = { path = "io-uring", version = "=4.4.2", features = ["agave-uns
 agave-jemalloc = { path = "jemalloc", version = "=4.4.2", features = ["agave-unstable-api"] }
 agave-logger = { path = "logger", version = "=4.4.2", features = ["agave-unstable-api"] }
 agave-math-utils = { path = "math-utils", version = "=4.4.2", features = ["agave-unstable-api"] }
+agave-ax-sig = { path = "ax-sig", version = "=4.4.2" }
 agave-pq-auth = { path = "pq-auth", version = "=4.4.2" }
 agave-precompiles = { path = "precompiles", version = "=4.4.2", features = ["agave-unstable-api"] }
 agave-random = { path = "random", version = "=4.4.2", features = ["agave-unstable-api"] }
@@ -599,6 +601,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fn-dsa-kgen]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.agave-ax-sig]
 opt-level = 3
 
 [profile.full-dev]
