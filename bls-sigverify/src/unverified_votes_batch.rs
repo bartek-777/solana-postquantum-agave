@@ -81,6 +81,30 @@ impl UnverifiedBatch {
     ) -> (Option<VerifiedBatch>, VoteVerificationStats) {
         let mut stats = VoteVerificationStats::default();
 
+        // PoC (white paper 5.4): votes carry no BLS signature. Every vote in
+        // this batch already had its Ax proof verified when it was admitted,
+        // so they are simply counted together. The aggregate keeps a
+        // placeholder signature that nothing ever checks.
+        if !agave_votor_messages::ax::VOTES_CARRY_BLS {
+            stats.num_individual_verified += self.batch.len();
+            let vote_aggregate = VoteAggregate::new_from_verified_votes(
+                self.rank_map.len(),
+                self.vote_payload_to_sign,
+                self.batch.iter().map(|v| (v.rank, v.stake)),
+                SignatureProjective::identity(),
+            );
+            let pubkeys = std::mem::take(&mut self.sender_vote_account_pubkeys);
+            return (
+                Some(VerifiedBatch::new(
+                    Vote::from(self.vote_payload_to_sign),
+                    vec![vote_aggregate],
+                    pubkeys,
+                )),
+                stats,
+            );
+        }
+        let _ = (ban_sender, thread_pool);
+
         // no need to do optimistic verification when batch size == 1.
         if let [unverified_vote] = self.batch.as_slice() {
             let ((verification_result, sender_identity_pubkey), time_us) = measure_us!({
@@ -351,6 +375,7 @@ impl UnverifiedVotePayload {
                 .verify_signature_prepared(&signature, prepared),
         }?;
         let vote_msg = VoteMessage {
+            ax: Vec::new(),
             vote: self.vote_message.vote,
             signature,
             rank: self.rank,

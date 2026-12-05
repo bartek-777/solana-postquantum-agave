@@ -46,6 +46,7 @@ fn generate_test_data(
             let bls_keypair = BLSKeypair::new();
             let signature = bls_keypair.sign(&payload);
             let vote_message = UnverifiedVoteMessage {
+                ax: Vec::new(),
                 vote,
                 signature: signature.into(),
                 shred_version,

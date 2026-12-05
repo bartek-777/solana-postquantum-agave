@@ -35,6 +35,8 @@ pub enum Error {
     Decode(DecodeError),
     #[error("wrong encoding base")]
     WrongEncoding,
+    #[error("aggregate signatures are not accepted on this chain")]
+    NotAccepted,
     #[error("overlapping primary and fallback bitmaps")]
     BitmapOverlap,
     #[error("Not enough stake {aggregate_stake}: {cert_fraction} < {required_fraction}")]
@@ -44,6 +46,14 @@ pub enum Error {
         required_fraction: Fraction,
     },
 }
+
+/// PoC (white paper 5.4): this chain has no aggregate signatures and no BLS
+/// keys on chain (the vote account field holds a tag, and every validator's
+/// in-memory "BLS key" is one public placeholder). A certificate or reward
+/// aggregate therefore proves nothing, and anyone could make one that
+/// checks out against the placeholder, so every verification here refuses.
+/// Finality comes from votes and approvals verified one by one.
+pub const AGGREGATE_SIGNATURES_ACCEPTED: bool = false;
 
 /// Verifies an Alpenglow `UnverifiedCertificate`.
 ///
@@ -75,6 +85,9 @@ pub fn verify_certificate(
     mut rank_map: impl FnMut(usize) -> Option<(NonZero<u64>, PopVerified<BlsPubkeyAffine>)>,
     thread_pool: Option<&ThreadPool>,
 ) -> Result<Certificate, Error> {
+    if !AGGREGATE_SIGNATURES_ACCEPTED {
+        return Err(Error::NotAccepted);
+    }
     let mut aggregate_stake = 0u64;
 
     // Wrap the `rank_map` to accumulate stake as a side-effect
@@ -133,6 +146,17 @@ fn verify_stake(
     }
 }
 
+/// PoC: the ranks named in a bitmap that carries no checkable signature (a
+/// leader's attestation of who voted; see
+/// `solana_runtime::validated_reward_certificate`). Nothing is verified here
+/// beyond the encoding.
+pub fn attested_ranks(ranks: &[u8], max_validators: usize) -> Result<Vec<usize>, Error> {
+    match decode(ranks, max_validators).map_err(Error::Decode)? {
+        Decoded::Base2(ranks) => Ok(ranks.iter_ones().collect()),
+        Decoded::Base3(_, _) => Err(Error::WrongEncoding),
+    }
+}
+
 /// Verifies a signature for a single payload signed by a set of validators.
 ///
 /// This function handles the "Base2" case where all participating validators have signed
@@ -146,6 +170,9 @@ pub fn verify_base2<S: AsSignatureAffine>(
     rank_map: impl FnMut(usize) -> Option<PopVerified<BlsPubkeyAffine>>,
     thread_pool: Option<&ThreadPool>,
 ) -> Result<(), Error> {
+    if !AGGREGATE_SIGNATURES_ACCEPTED {
+        return Err(Error::NotAccepted);
+    }
     let ranks = decode(ranks, max_validators).map_err(Error::Decode)?;
     let ranks = match ranks {
         Decoded::Base2(ranks) => ranks,
