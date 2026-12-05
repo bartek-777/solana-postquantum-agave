@@ -162,6 +162,7 @@ mod tests {
             Some(stakes) => NonZero::new(stakes[rank]).unwrap(),
         };
         let vote_msg = VoteMessage {
+            ax: Vec::new(),
             vote,
             signature,
             rank: rank.try_into().unwrap(),

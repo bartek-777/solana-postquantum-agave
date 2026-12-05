@@ -787,6 +787,14 @@ impl Validator {
         xdp_transmit_setup: Option<XdpTransmitSetup>,
         exit: Arc<AtomicBool>,
     ) -> Result<Self> {
+        // PoC: the vote signer keeps its record of used one-time keys in the
+        // ledger folder, so that a restart does not forget them.
+        agave_votor::voting_utils::set_ax_journal_dir(vote_account, ledger_path);
+        // PoC: so are the other validators' key tables it has received.
+        agave_bls_sigverify::bls_sigverifier::saved_tables::set_dir(
+            &identity_keypair.pubkey(),
+            &ledger_path.join("ax-peer-keys"),
+        );
         #[cfg(debug_assertions)]
         const DEBUG_ASSERTION_STATUS: &str = "enabled";
         #[cfg(not(debug_assertions))]

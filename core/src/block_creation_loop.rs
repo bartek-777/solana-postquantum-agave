@@ -574,6 +574,20 @@ fn produce_block_footer(
     let block_final_cert =
         highest_finalized.map(ValidatedBlockFinalizationCert::to_block_final_cert);
 
+    // PoC (white paper 5.4): no aggregate signatures, so no finalization
+    // certificate in the footer. The reward fields carry the leader's
+    // attestation of who voted (bitmaps; nothing in them is a signature).
+    use solana_runtime::block_component_processor::{
+        FOOTER_CARRIES_CERTIFICATES, FOOTER_CARRIES_VOTE_ATTESTATIONS,
+    };
+    let block_final_cert = block_final_cert.filter(|_| FOOTER_CARRIES_CERTIFICATES);
+    let (skip_reward_cert, notar_reward_cert) =
+        if FOOTER_CARRIES_CERTIFICATES || FOOTER_CARRIES_VOTE_ATTESTATIONS {
+            (skip_reward_cert, notar_reward_cert)
+        } else {
+            (None, None)
+        };
+
     BlockFooterV1 {
         bank_hash: Hash::default(),
         block_producer_time_nanos: block_producer_time_nanos as u64,
@@ -836,16 +850,58 @@ fn record_and_complete_block(
             notar,
             validators,
         } = reward_certs;
+        // PoC (white paper 5.4): the leader applies to its own bank exactly
+        // what its footer carries. Otherwise its bank hash differs from
+        // what every replaying validator computes.
+        let carries_certificates =
+            solana_runtime::block_component_processor::FOOTER_CARRIES_CERTIFICATES;
+        let carries_attestations = carries_certificates
+            || solana_runtime::block_component_processor::FOOTER_CARRIES_VOTE_ATTESTATIONS;
+        let (skip, notar, validators) = if carries_attestations {
+            (skip, notar, validators)
+        } else {
+            (None, None, Default::default())
+        };
         let reward_cert =
             ValidatedRewardCert::try_new_for_leader(&bank, &skip, &notar, validators)?;
         let guard = ctx.highest_finalized.read().unwrap();
-        let footer = produce_block_footer(&bank, skip, notar, guard.as_ref());
-        let final_cert_input = guard.as_ref().map(|c| c.vote_rewards_input());
+        let mut footer = produce_block_footer(&bank, skip, notar, guard.as_ref());
+        let final_cert_input = guard
+            .as_ref()
+            .filter(|_| carries_certificates)
+            .map(|c| c.vote_rewards_input());
 
         // BankingStage may still be executing batches that were already recorded.
         // Footer processing mutates vote accounts directly, so wait for execution to complete first.
         bank.wait_for_inflight_commits();
 
+        // PoC (white paper 5.2): commit the root of our key table for one of
+        // the next key periods, if one is still missing on chain. The same
+        // change is applied to our own bank so every validator computes the
+        // same hash.
+        let vote_address = bank.leader().vote_address;
+        if let Some((period, root)) = agave_votor::voting_utils::ax_key_root_to_commit(
+            &vote_address,
+            bank.slot(),
+            |period| {
+                solana_runtime::ax_keys::committed_key_root(&bank, &vote_address, period).is_some()
+            },
+        ) {
+            let committed =
+                solana_runtime::ax_keys::commit_key_root(&bank, &vote_address, period, root);
+            trace!(
+                "{}: ax key root for period {period} in slot {}: committed={committed}",
+                ctx.my_pubkey,
+                bank.slot()
+            );
+            if committed {
+                solana_runtime::ax_keys::append_root_to_user_agent(
+                    &mut footer.block_user_agent,
+                    period,
+                    &root,
+                );
+            }
+        }
         BlockComponentProcessor::update_bank_with_footer_fields(
             &bank,
             i64::try_from(footer.block_producer_time_nanos)
