@@ -325,6 +325,19 @@ pub struct BlockComponentProcessor {
     has_genesis_certificate_marker: bool,
 }
 
+/// PoC, after the Alpenglow white paper v1.2, section 5.4: no aggregate
+/// signature scheme is used. Block footers
+/// therefore carry no finalization certificate, which is a BLS aggregate in
+/// Agave.
+pub const FOOTER_CARRIES_CERTIFICATES: bool = false;
+
+/// PoC: footers do carry the leader's attestation of who voted eight slots
+/// earlier, in the fields upstream uses for reward certificates (bitmaps,
+/// with a placeholder for the aggregate signature). Vote credits come from
+/// it; see `validated_reward_certificate::VOTE_ATTESTATIONS`.
+pub const FOOTER_CARRIES_VOTE_ATTESTATIONS: bool =
+    crate::validated_reward_certificate::VOTE_ATTESTATIONS;
+
 impl BlockComponentProcessor {
     pub fn on_final(
         &self,
@@ -609,12 +622,23 @@ impl BlockComponentProcessor {
         let BlockFooterV1 {
             bank_hash,
             block_producer_time_nanos,
-            block_user_agent: _,
+            block_user_agent,
             block_final_cert,
             skip_reward_cert,
             notar_reward_cert,
         } = footer;
 
+        // PoC (white paper 5.4): no aggregate signatures. A finalization
+        // certificate in a footer is ignored: not verified, not counted and
+        // not handed to the consensus pool. The reward fields are read as
+        // the leader's attestation of who voted (no signature is checked).
+        let block_final_cert = block_final_cert.filter(|_| FOOTER_CARRIES_CERTIFICATES);
+        let (skip_reward_cert, notar_reward_cert) =
+            if FOOTER_CARRIES_CERTIFICATES || FOOTER_CARRIES_VOTE_ATTESTATIONS {
+                (skip_reward_cert, notar_reward_cert)
+            } else {
+                (None, None)
+            };
         let reward_cert = ValidatedRewardCert::try_new(
             bank,
             shred_version,
@@ -657,6 +681,13 @@ impl BlockComponentProcessor {
                 .as_ref()
                 .map(|(validators, slot)| (validators, *slot)),
         )?;
+
+        // PoC (white paper 5.2): the leader may commit the root of its key
+        // table for the next key period. Recording it changes the bank, so
+        // the leader does the same on its own copy of the block.
+        if let Some((period, root)) = crate::ax_keys::root_from_user_agent(&block_user_agent) {
+            crate::ax_keys::commit_key_root(bank, &bank.leader().vote_address, period, root);
+        }
 
         // Send finalization cert(s) to consensus pool
         if let Some((finalize_cert, notarize_cert)) = pool_input

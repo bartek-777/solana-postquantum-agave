@@ -5,7 +5,9 @@ use {
     thiserror::Error,
 };
 
-pub const MAX_GENESIS_ARCHIVE_UNPACKED_SIZE: u64 = 10 * 1024 * 1024; // 10 MiB
+// PoC: raised from 10 MiB. Genesis holds every validator's first-period Ax
+// key table (5.36 MiB each at the paper's 18,000-slot epoch).
+pub const MAX_GENESIS_ARCHIVE_UNPACKED_SIZE: u64 = 1024 * 1024 * 1024; // 1 GiB
 
 #[derive(Error, Debug)]
 pub enum OpenGenesisConfigError {

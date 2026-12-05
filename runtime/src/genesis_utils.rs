@@ -116,9 +116,13 @@ impl ValidatorVoteKeypairs {
     }
 
     pub fn new_rand() -> Self {
-        let node_keypair = Keypair::new();
-        let vote_keypair = Keypair::new();
-        let stake_keypair = Keypair::new();
+        // PoC: a node identity is the hash of a Falcon-512 key.
+        let node_keypair = Keypair::new_falcon();
+        // PoC: so are the vote account, its authorized voter (the same key
+        // pair in tests) and the stake account: no elliptic-curve key names
+        // an account of a validator.
+        let vote_keypair = Keypair::new_falcon();
+        let stake_keypair = Keypair::new_falcon();
         Self::new(node_keypair, vote_keypair, stake_keypair)
     }
 }
@@ -214,6 +218,15 @@ pub fn create_genesis_config_with_vote_accounts_and_cluster_type(
 
     if is_alpenglow {
         activate_all_features_alpenglow(&mut genesis_config);
+        // PoC: publish every genesis validator's Ax one-time keys.
+        for keypairs in voting_keypairs {
+            let keypairs = keypairs.borrow();
+            crate::ax_keys::add_key_table_to_genesis(
+                &mut genesis_config,
+                &keypairs.vote_keypair.pubkey(),
+                &keypairs.vote_keypair,
+            );
+        }
     }
 
     let mut genesis_config_info = GenesisConfigInfo {
@@ -265,6 +278,31 @@ pub fn create_genesis_config_with_vote_accounts_and_cluster_type(
     }
 
     genesis_config_info
+}
+
+/// PoC: adds one more staked validator to an Alpenglow genesis config, with
+/// its Ax key accounts. Used by the test validator for a validator that
+/// never runs (slashing experiments).
+pub fn add_validator_to_genesis(
+    genesis_config: &mut GenesisConfig,
+    keypairs: &ValidatorVoteKeypairs,
+    stake_lamports: u64,
+) {
+    let vote_pubkey = keypairs.vote_keypair.pubkey();
+    let accounts = create_validator(
+        &genesis_config.rent,
+        keypairs.node_keypair.pubkey(),
+        VALIDATOR_LAMPORTS,
+        vote_pubkey,
+        minimum_vote_account_balance_for_vat(100),
+        keypairs.stake_keypair.pubkey(),
+        stake_lamports.max(minimum_stake_lamports_for_vat(&genesis_config.rent)),
+        Some(keypairs.bls_keypair.public.to_bytes_compressed()),
+    )
+    .into_iter()
+    .map(|(pubkey, account)| (pubkey, Account::from(account)));
+    genesis_config.accounts.extend(accounts);
+    crate::ax_keys::add_key_table_to_genesis(genesis_config, &vote_pubkey, &keypairs.vote_keypair);
 }
 
 pub fn create_genesis_config_with_leader(
@@ -422,6 +460,9 @@ pub(crate) fn create_validator(
     stake_lamports: u64,
     bls_pubkey: Option<[u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE]>,
 ) -> Vec<(Pubkey, AccountSharedData)> {
+    // PoC: whatever BLS key the caller derived is dropped; the field gets
+    // the vote account's voter key tag (no elliptic-curve key on chain).
+    let bls_pubkey = bls_pubkey.map(|_| vote_state::voter_key_id(&vote_pubkey));
     let vote_account = vote_state::create_v4_account_with_authorized(
         &node_pubkey,
         &vote_pubkey,

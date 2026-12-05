@@ -1928,6 +1928,10 @@ impl Bank {
             thread_pool.install(|| { self.compute_and_apply_new_feature_activations() })
         );
 
+        // PoC: stake of validators with a proven double block commitment is
+        // taken before the new epoch's stakes are computed.
+        crate::ax_keys::apply_slashing(self, parent_epoch);
+
         let mut rewards_metrics = RewardsMetrics::default();
         let NewEpochBundle {
             stake_history,
@@ -5059,6 +5063,24 @@ impl Bank {
             .accounts
             .accounts_db
             .flush_accounts_cache(true, Some(self.slot()))
+    }
+
+    /// PoC: the stake accounts whose delegation `wanted` selects, copied out
+    /// of the stakes cache (storing an account updates that cache).
+    pub(crate) fn stake_accounts_delegated(
+        &self,
+        wanted: impl Fn(&Delegation) -> bool,
+    ) -> Vec<(Pubkey, AccountSharedData, solana_stake_interface::state::StakeStateV2)> {
+        let stakes = self.stakes_cache.stakes();
+        stakes
+            .stake_delegations()
+            .iter()
+            .filter(|(_, stake_account)| wanted(stake_account.delegation()))
+            .map(|(address, stake_account)| {
+                let (account, state) = stake_account.clone().into();
+                (*address, account, state)
+            })
+            .collect()
     }
 
     /// Technically this issues (or even burns!) new lamports,

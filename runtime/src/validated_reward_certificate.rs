@@ -72,6 +72,24 @@ fn extract_slot(
 }
 
 /// Struct built by validating incoming reward certs.
+/// PoC: vote credits without aggregate signatures (this fork's design; the
+/// white paper says nothing about rewards). The leader of slot `s + 8`
+/// states in its block footer which validators' notarization and skip votes
+/// for slot `s` it received, as bitmaps over the validator ranking. Every
+/// validator replaying the block credits exactly those validators, through
+/// upstream's vote credit and inflation reward code.
+///
+/// What this is not: a proof. Upstream's footer carries a BLS aggregate of
+/// the votes, so a leader can only credit validators that really voted. A
+/// hash-based vote is about 1 kB and cannot be aggregated, so a thousand of
+/// them per slot do not fit a block. Here a leader can credit a validator
+/// that did not vote, or leave out one that did (that second part a leader
+/// can do upstream too). Rewards are shares of a fixed amount per epoch, so
+/// wrong credits move rewards between validators and create no new money.
+/// A stronger rule (credit only what several successive leaders attest) is
+/// possible and not built.
+pub const VOTE_ATTESTATIONS: bool = true;
+
 #[derive(Debug, Clone)]
 pub struct ValidatedRewardCert {
     /// List of validators that were present in the reward certs.
@@ -105,6 +123,32 @@ impl ValidatedRewardCert {
             })
         };
 
+        // PoC (white paper 5.4): there is no aggregate signature to check.
+        // What a footer carries is the leader's *attestation* of who voted
+        // in the reward slot: the bitmaps, with a placeholder where upstream
+        // has the aggregate. Every validator named is credited. See
+        // [`VOTE_ATTESTATIONS`] for what that does and does not guarantee.
+        if !agave_bls_cert_verify::cert_verify::AGGREGATE_SIGNATURES_ACCEPTED {
+            let _ = shred_version;
+            let bitmaps = skip
+                .iter()
+                .map(|skip| skip.to_bitmap())
+                .chain(notar.iter().map(|notar| notar.bitmap()));
+            for bitmap in bitmaps {
+                for rank in
+                    agave_bls_cert_verify::cert_verify::attested_ranks(bitmap, max_validators)?
+                {
+                    rank_map(rank).ok_or(BlsCertVerifyError::MissingRank)?;
+                }
+            }
+            if validators.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(Self {
+                validators,
+                reward_slot,
+            }));
+        }
         if let Some(skip) = skip {
             let vote = Vote::new_skip_vote(skip.slot);
             let payload = get_vote_payload_to_sign(vote, shred_version);
@@ -217,6 +261,7 @@ mod tests {
         let payload = get_vote_payload_to_sign(vote, shred_version);
         let signature = keypair.sign(&payload).into();
         VoteMessage {
+            ax: Vec::new(),
             vote,
             signature,
             rank: rank.try_into().unwrap(),
@@ -291,27 +336,18 @@ mod tests {
         }
     }
 
+    /// PoC: the footer's reward fields are a leader's attestation. The
+    /// validators its bitmaps name are credited, whatever stands in the
+    /// signature field; a bitmap that names a rank beyond the validator set
+    /// or is not a bitmap fails the block.
     #[test]
-    fn validate_try_new() {
+    fn attested_voters_are_credited_without_a_signature() {
         let reward_slot = 1;
         let bank_slot = reward_slot + NUM_SLOTS_FOR_REWARD;
-        let num_skip_validators = 3;
-        let num_notar_validators = 5;
-        let num_validators = num_skip_validators + num_notar_validators;
-
+        let num_validators = 8;
         let validator_keypairs = (0..num_validators)
             .map(|_| ValidatorVoteKeypairs::new_rand())
             .collect::<Vec<_>>();
-        let shred_version = rand::rng().random();
-        let keypair_map = validator_keypairs
-            .iter()
-            .map(|k| {
-                (
-                    BLSPubkeyCompressed::from(*k.bls_keypair.public),
-                    k.bls_keypair.clone(),
-                )
-            })
-            .collect::<HashMap<_, _>>();
         let genesis = create_genesis_config_with_alpenglow_vote_accounts(
             1_000_000_000,
             &validator_keypairs,
@@ -320,48 +356,58 @@ mod tests {
         let (bank, _bank_forks) =
             Bank::new_for_tests(&genesis.genesis_config).wrap_with_bank_forks_for_tests();
         let bank = Bank::new_from_parent(bank, SlotLeader::default(), bank_slot);
-
         let rank_map = bank
             .epoch_stakes_from_slot(reward_slot)
             .unwrap()
             .bls_pubkey_to_rank_map();
-        let signing_keys = (0..num_validators)
-            .map(|index| {
-                let pubkey_affine = rank_map.get_pubkey_stake_entry(index).unwrap().bls_pubkey;
-                keypair_map
-                    .get(&BLSPubkeyCompressed::from(*pubkey_affine))
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
-
-        let block_id = Hash::new_unique();
-        let notar_vote = Vote::new_notarization_vote(Block {
-            slot: reward_slot,
-            block_id,
-        });
-        let notar_votes = (0..num_notar_validators)
-            .map(|rank| new_vote_msg(notar_vote, rank, signing_keys[rank], shred_version))
-            .collect::<Vec<_>>();
-        let (signature, bitmap) = build_sig_bitmap(&notar_votes);
-        let notar_reward_cert =
-            NotarRewardCertificate::try_new(reward_slot, block_id, signature, bitmap).unwrap();
-
-        let skip_vote = Vote::new_skip_vote(reward_slot);
-        let skip_votes = (num_notar_validators..num_validators)
-            .map(|rank| new_vote_msg(skip_vote, rank, signing_keys[rank], shred_version))
-            .collect::<Vec<_>>();
-        let (signature, bitmap) = build_sig_bitmap(&skip_votes);
-        let skip_reward_cert =
-            SkipRewardCertificate::try_new(reward_slot, signature, bitmap).unwrap();
-
-        let validated_reward_cert = ValidatedRewardCert::try_new(
-            &bank,
-            shred_version,
-            &Some(skip_reward_cert),
-            &Some(notar_reward_cert),
+        let vote_account =
+            |rank: usize| rank_map.get_pubkey_stake_entry(rank).unwrap().vote_account_pubkey;
+        let bitmap = |ranks: &[usize], len: usize| {
+            let mut bits = BitVec::<u8, bitvec::order::Lsb0>::repeat(false, len);
+            for rank in ranks {
+                bits.set(*rank, true);
+            }
+            encode_base2(&bits).unwrap()
+        };
+        // No signature at all: the field holds zeros.
+        let nothing = BlsSignatureCompressed([0; BLS_SIGNATURE_COMPRESSED_SIZE]);
+        let notar = NotarRewardCertificate::try_new(
+            reward_slot,
+            Hash::new_unique(),
+            nothing,
+            bitmap(&[0, 1, 2, 4], num_validators),
         )
-        .unwrap()
         .unwrap();
-        assert_eq!(validated_reward_cert.validators.len(), num_validators);
+        let skip =
+            SkipRewardCertificate::try_new(reward_slot, nothing, bitmap(&[6], num_validators))
+                .unwrap();
+        let credited = ValidatedRewardCert::try_new(&bank, 7, &Some(skip), &Some(notar.clone()))
+            .unwrap()
+            .unwrap();
+        let expected: HashSet<Pubkey> = [0, 1, 2, 4, 6].into_iter().map(vote_account).collect();
+        assert_eq!(credited.validators, expected);
+        assert_eq!(credited.reward_slot, reward_slot);
+
+        // Nobody named: nothing to credit.
+        let empty =
+            SkipRewardCertificate::try_new(reward_slot, nothing, bitmap(&[], num_validators))
+                .unwrap();
+        assert!(ValidatedRewardCert::try_new(&bank, 7, &Some(empty), &None).unwrap().is_none());
+        // A rank that is not a validator, and bytes that are not a bitmap.
+        let beyond = SkipRewardCertificate::try_new(
+            reward_slot,
+            nothing,
+            bitmap(&[num_validators + 3], num_validators + 4),
+        )
+        .unwrap();
+        assert!(ValidatedRewardCert::try_new(&bank, 7, &Some(beyond), &None).is_err());
+        let garbage = SkipRewardCertificate::try_new(reward_slot, nothing, vec![9]).unwrap();
+        assert!(ValidatedRewardCert::try_new(&bank, 7, &Some(garbage), &None).is_err());
+        // The reward slot must still be exactly eight slots back.
+        let wrong_slot =
+            SkipRewardCertificate::try_new(reward_slot + 1, nothing, bitmap(&[1], num_validators))
+                .unwrap();
+        assert!(ValidatedRewardCert::try_new(&bank, 7, &Some(wrong_slot), &None).is_err());
+        let _ = notar;
     }
 }
