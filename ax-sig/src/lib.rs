@@ -20,6 +20,7 @@
 //! Unaudited prototype code. A one-time key must sign one message only.
 #![allow(clippy::arithmetic_side_effects)]
 
+pub mod relays;
 pub mod rotation;
 pub mod votes;
 
