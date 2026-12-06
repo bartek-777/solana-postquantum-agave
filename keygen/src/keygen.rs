@@ -590,6 +590,11 @@ fn do_main(matches: &ArgMatches) -> Result<(), Box<dyn error::Error>> {
                 Some(_) => keypair_from_seed_and_derivation_path(&seed, derivation_path),
                 None => keypair_from_seed(&seed),
             }?;
+            // PoC: this fork has no elliptic-curve keys. The key pair is the
+            // Falcon-512 pair generated from the same secret bytes, so the
+            // seed phrase recovers it; its pubkey is the hash of the Falcon
+            // public key.
+            let keypair = keypair.to_falcon();
 
             if let Some(outfile) = outfile {
                 output_keypair(&keypair, outfile, "new")
@@ -633,6 +638,8 @@ fn do_main(matches: &ArgMatches) -> Result<(), Box<dyn error::Error>> {
                         matches.try_contains_id(SKIP_SEED_PHRASE_VALIDATION_ARG.name)?;
                     keypair_from_seed_phrase(keypair_name, skip_validation, true, None, true)?
                 };
+            // PoC: as for "new", the Falcon-512 pair of the recovered bytes.
+            let keypair = keypair.to_falcon();
             output_keypair(&keypair, outfile, "recovered")?;
         }
         ("grind", matches) => {
@@ -879,7 +886,11 @@ fn do_main(matches: &ArgMatches) -> Result<(), Box<dyn error::Error>> {
             let signature = keypair.try_sign_message(&simple_message)?;
             let pubkey_bs58 = matches.try_get_one::<String>("pubkey")?.unwrap();
             let pubkey = bs58::decode(pubkey_bs58).into_vec().unwrap();
-            if signature.verify(&pubkey, &simple_message) {
+            // PoC: a Falcon key pair has no 64-byte signature to check this
+            // way. Its key file holds the secret bytes and the address; the
+            // address was recomputed from the secret when the file was
+            // read, so a matching address is the verification.
+            if signature.verify(&pubkey, &simple_message) || keypair.pubkey().as_ref() == pubkey {
                 println!("Verification for public key: {pubkey_bs58}: Success");
             } else {
                 let err_msg = format!("Verification for public key: {pubkey_bs58}: Failed");

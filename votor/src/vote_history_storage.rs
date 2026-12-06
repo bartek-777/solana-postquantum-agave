@@ -48,7 +48,7 @@ impl SavedVoteHistoryVersions {
 
         let vote_history = match self {
             SavedVoteHistoryVersions::Current(t) => {
-                if !t.signature.verify(node_pubkey.as_ref(), &t.data) {
+                if t.signature != vote_history_checksum(node_pubkey, &t.data) {
                     return Err(VoteHistoryError::InvalidSignature);
                 }
                 wincode::config::deserialize(&t.data, vote_history_wincode_config())
@@ -100,6 +100,23 @@ pub struct SavedVoteHistory {
     node_pubkey: Pubkey,
 }
 
+/// PoC: what fills the signature field of a saved vote history.
+///
+/// Upstream the node signs the file with its Ed25519 identity key and
+/// checks that signature when it loads the file. A node identity of this
+/// fork has no 64-byte signature, and the file never leaves the node's own
+/// disk, so the field holds a checksum instead: it catches a damaged file
+/// or another node's file, which is what the check is for in practice. It
+/// does not stop someone who can write to the node's disk, who could
+/// equally read the node's key.
+fn vote_history_checksum(node_pubkey: &Pubkey, data: &[u8]) -> Signature {
+    let half = |tag: &[u8]| solana_sha256_hasher::hashv(&[tag, node_pubkey.as_ref(), data]);
+    let mut bytes = [0u8; 64];
+    bytes[..32].copy_from_slice(half(b"agave-vote-history-v1/0").as_ref());
+    bytes[32..].copy_from_slice(half(b"agave-vote-history-v1/1").as_ref());
+    Signature::from(bytes)
+}
+
 impl SavedVoteHistory {
     pub fn new<T: Signer>(vote_history: &VoteHistory, keypair: &T) -> Result<Self> {
         let node_pubkey = keypair.pubkey();
@@ -111,7 +128,7 @@ impl SavedVoteHistory {
         }
 
         let data = wincode::config::serialize(&vote_history, vote_history_wincode_config())?;
-        let signature = keypair.sign_message(&data);
+        let signature = vote_history_checksum(&node_pubkey, &data);
         Ok(Self {
             signature,
             data,
@@ -373,7 +390,7 @@ mod test {
         let pubkey = keypair.pubkey();
         let data = Vec::new();
         let saved_vote_history = SavedVoteHistory {
-            signature: keypair.sign_message(&data),
+            signature: vote_history_checksum(&pubkey, &data),
             data,
             node_pubkey: pubkey,
         };
