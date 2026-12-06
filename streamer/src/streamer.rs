@@ -72,6 +72,11 @@ pub struct StakedNodes {
     stakes: Arc<HashMap<Pubkey, u64>>,
     overrides: HashMap<Pubkey, u64>,
     total_stake: u64,
+    /// PoC: whether a client claiming one of these identities has to prove
+    /// it (see `solana_tls_utils::ChannelIdentity`). A validator always
+    /// asks for the proof; the default, without, is for the unit tests
+    /// inherited from upstream, whose clients cannot send one.
+    identity_proofs_required: bool,
 }
 
 pub type PacketBatchReceiver = Receiver<PacketBatch>;
@@ -412,7 +417,22 @@ impl StakedNodes {
             stakes,
             overrides,
             total_stake,
+            identity_proofs_required: false,
         }
+    }
+
+    /// PoC: a client that claims a staked identity must prove it.
+    pub fn with_identity_proofs_required(mut self) -> Self {
+        self.identity_proofs_required = true;
+        self
+    }
+
+    /// PoC: true if a client claiming to be `pubkey` has to prove that
+    /// identity before it is treated as that staked node. The certificate
+    /// alone proves nothing: it names an identity and is signed by a
+    /// throwaway key.
+    pub fn must_prove_identity(&self, pubkey: &Pubkey) -> bool {
+        self.identity_proofs_required && self.get_node_stake(pubkey).is_some()
     }
 
     pub fn get_node_stake(&self, pubkey: &Pubkey) -> Option<u64> {

@@ -114,12 +114,8 @@ impl Clone for QuicConfig {
 
 impl NewConnectionConfig for QuicConfig {
     fn new() -> Result<Self, ClientError> {
-        let (cert, priv_key) = new_dummy_x509_certificate(&Keypair::new());
         Ok(Self {
-            client_certificate: RwLock::new(Arc::new(QuicClientCertificate {
-                certificate: cert,
-                key: priv_key,
-            })),
+            client_certificate: RwLock::new(Arc::new(QuicClientCertificate::new(None))),
             maybe_staked_nodes: None,
             maybe_client_pubkey: None,
             client_endpoint: None,
@@ -134,25 +130,15 @@ impl QuicConfig {
     }
 
     pub fn update_client_certificate(&mut self, keypair: &Keypair, _ipaddr: IpAddr) {
-        let (cert, priv_key) = new_dummy_x509_certificate(keypair);
-
         let mut cert_guard = self.client_certificate.write().unwrap();
 
-        *cert_guard = Arc::new(QuicClientCertificate {
-            certificate: cert,
-            key: priv_key,
-        });
+        *cert_guard = Arc::new(QuicClientCertificate::new(Some(keypair)));
     }
 
     pub fn update_keypair(&self, keypair: &Keypair) {
-        let (cert, priv_key) = new_dummy_x509_certificate(keypair);
-
         let mut cert_guard = self.client_certificate.write().unwrap();
 
-        *cert_guard = Arc::new(QuicClientCertificate {
-            certificate: cert,
-            key: priv_key,
-        });
+        *cert_guard = Arc::new(QuicClientCertificate::new(Some(keypair)));
     }
 
     pub fn set_staked_nodes(

@@ -345,7 +345,19 @@ pub fn setup_endpoint(
 ) -> Result<Endpoint, ConnectionWorkersSchedulerError> {
     let client_config = build_client_config(stake_identity.as_ref(), initial_congestion_window);
     let endpoint = create_client_endpoint(bind, client_config)?;
+    register_channel_identity(&endpoint, stake_identity.as_ref());
     Ok(endpoint)
+}
+
+/// PoC: lets this endpoint's connection workers prove the identity it
+/// connects with; see `solana_tls_utils::ChannelIdentity`.
+fn register_channel_identity(endpoint: &Endpoint, stake_identity: Option<&StakeIdentity>) {
+    if let Ok(local_addr) = endpoint.local_addr() {
+        solana_tls_utils::set_endpoint_channel_identity(
+            local_addr,
+            stake_identity.and_then(|identity| identity.as_certificate().channel_identity.clone()),
+        );
+    }
 }
 
 fn build_client_config(
@@ -365,10 +377,11 @@ fn update_identity(
     update_identity_receiver: &mut watch::Receiver<Option<StakeIdentity>>,
     initial_congestion_window: Option<u64>,
 ) {
-    let client_config = build_client_config(
-        update_identity_receiver.borrow_and_update().as_ref(),
-        initial_congestion_window,
-    );
+    let client_config = {
+        let stake_identity = update_identity_receiver.borrow_and_update();
+        register_channel_identity(endpoint, stake_identity.as_ref());
+        build_client_config(stake_identity.as_ref(), initial_congestion_window)
+    };
     endpoint.set_default_client_config(client_config);
     // Flush workers since they are handling connections created
     // with outdated certificate.

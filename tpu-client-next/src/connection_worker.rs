@@ -310,6 +310,16 @@ impl ConnectionWorker {
                 );
                 match res {
                     Ok(Ok(connection)) => {
+                        // PoC: prove the identity this endpoint connects
+                        // with, before any transaction is sent.
+                        if let Some(channel_identity) = self
+                            .endpoint
+                            .local_addr()
+                            .ok()
+                            .and_then(|addr| solana_tls_utils::endpoint_channel_identity(&addr))
+                        {
+                            channel_identity.send_proof(&connection).await;
+                        }
                         self.last_congestion_events = 0;
                         self.connection = ConnectionState::Active(connection);
                     }

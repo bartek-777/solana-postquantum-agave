@@ -70,7 +70,7 @@ pub(crate) fn create_client_config(
         res
     };
 
-    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(crypto).unwrap()));
+    let mut config = ClientConfig::new(Arc::new(solana_tls_utils::quic_client_config(crypto).unwrap()));
     config.transport_config(Arc::new(transport_config));
 
     config

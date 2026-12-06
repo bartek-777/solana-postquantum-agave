@@ -43,6 +43,15 @@ pub(crate) trait QosController<C: ConnectionContext> {
     /// Build the ConnectionContext for a connection
     fn build_connection_context(&self, connection: &Connection) -> C;
 
+    /// PoC: build the ConnectionContext for a connection whose client
+    /// claimed a staked identity but did not prove that identity's
+    /// post-quantum channel key. It is served as an unstaked client.
+    fn build_unproven_connection_context(&self, connection: &Connection) -> C;
+
+    /// PoC: the stake map, which also knows which identities have a channel
+    /// key to prove.
+    fn staked_nodes(&self) -> &std::sync::RwLock<crate::streamer::StakedNodes>;
+
     /// Returns whether the peer still retains enough stake relative to the value cached in
     /// the connection context, i.e. whether the connection may stay alive.
     fn has_sufficient_stake(&self, context: &C) -> bool;

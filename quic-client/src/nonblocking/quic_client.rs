@@ -106,7 +106,7 @@ impl QuicLazyInitializedEndpoint {
         crypto.enable_early_data = true;
         crypto.alpn_protocols = vec![ALPN_TPU_PROTOCOL_ID.to_vec()];
 
-        let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(crypto).unwrap()));
+        let mut config = ClientConfig::new(Arc::new(solana_tls_utils::quic_client_config(crypto).unwrap()));
         let mut transport_config = TransportConfig::default();
 
         let timeout = IdleTimeout::try_from(QUIC_MAX_TIMEOUT).unwrap();
@@ -130,14 +130,7 @@ impl QuicLazyInitializedEndpoint {
 
 impl Default for QuicLazyInitializedEndpoint {
     fn default() -> Self {
-        let (cert, priv_key) = new_dummy_x509_certificate(&Keypair::new());
-        Self::new(
-            Arc::new(QuicClientCertificate {
-                certificate: cert,
-                key: priv_key,
-            }),
-            None,
-        )
+        Self::new(Arc::new(QuicClientCertificate::new(None)), None)
     }
 }
 
@@ -147,6 +140,9 @@ impl Default for QuicLazyInitializedEndpoint {
 struct QuicNewConnection {
     endpoint: Arc<Endpoint>,
     connection: Arc<Connection>,
+    /// PoC: proves our identity with its post-quantum channel key on every
+    /// new connection.
+    channel_identity: Option<Arc<solana_tls_utils::ChannelIdentity>>,
 }
 
 impl QuicNewConnection {
@@ -157,6 +153,7 @@ impl QuicNewConnection {
         stats: &ClientStats,
     ) -> Result<Self, QuicError> {
         let mut make_connection_measure = Measure::start("make_connection_measure");
+        let channel_identity = endpoint.client_certificate.channel_identity.clone();
         let endpoint = endpoint.get_endpoint().await;
         let server_name = socket_addr_to_quic_server_name(addr);
         let connecting = endpoint.connect(addr, &server_name)?;
@@ -172,10 +169,14 @@ impl QuicNewConnection {
                 .fetch_add(make_connection_measure.as_ms(), Ordering::Relaxed);
 
             let connection = connecting_result?;
+            if let Some(channel_identity) = &channel_identity {
+                channel_identity.send_proof(&connection).await;
+            }
 
             Ok(Self {
                 endpoint,
                 connection: Arc::new(connection),
+                channel_identity,
             })
         } else {
             Err(ConnectionError::TimedOut.into())
@@ -222,6 +223,11 @@ impl QuicNewConnection {
                 }
             }
         };
+        // The handshake is complete here on both paths, and nothing else
+        // has been sent on the connection yet.
+        if let Some(channel_identity) = &self.channel_identity {
+            channel_identity.send_proof(&connection).await;
+        }
         self.connection = Arc::new(connection);
         Ok(self.connection.clone())
     }

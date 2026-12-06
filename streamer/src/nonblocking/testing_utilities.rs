@@ -78,7 +78,7 @@ pub fn get_client_config(keypair: &Keypair) -> ClientConfig {
     crypto.enable_early_data = true;
     crypto.alpn_protocols = vec![ALPN_TPU_PROTOCOL_ID.to_vec()];
 
-    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(crypto).unwrap()));
+    let mut config = ClientConfig::new(Arc::new(solana_tls_utils::quic_client_config(crypto).unwrap()));
 
     let mut transport_config = TransportConfig::default();
     let timeout = IdleTimeout::try_from(QUIC_MAX_TIMEOUT).unwrap();

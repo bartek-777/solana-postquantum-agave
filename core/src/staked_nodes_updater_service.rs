@@ -35,7 +35,10 @@ impl StakedNodesUpdaterService {
                         root_bank.current_epoch_staked_nodes()
                     };
                     let overrides = staked_nodes_overrides.read().unwrap().clone();
-                    *staked_nodes.write().unwrap() = StakedNodes::new(stakes, overrides);
+                    // PoC (white paper 5.7): a client claiming a staked
+                    // identity has to prove it with that identity's key.
+                    *staked_nodes.write().unwrap() =
+                        StakedNodes::new(stakes, overrides).with_identity_proofs_required();
                     std::thread::sleep(STAKE_REFRESH_CYCLE);
                 }
             })

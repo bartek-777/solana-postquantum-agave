@@ -428,6 +428,35 @@ where
     tasks.wait().await;
 }
 
+/// PoC: connections on which a client proved the post-quantum channel key
+/// of the staked identity it claimed, and ones on which it did not (served
+/// as unstaked), across all ingest servers in this process.
+pub static INGEST_IDENTITIES_PROVEN: AtomicU64 = AtomicU64::new(0);
+pub static INGEST_IDENTITIES_UNPROVEN: AtomicU64 = AtomicU64::new(0);
+
+/// How long a client that claims a staked identity has to send its proof.
+const CHANNEL_PROOF_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// PoC: reads the identity proof from the first stream of `connection` and
+/// checks that its key hashes to `client` and signed this session.
+async fn receive_channel_proof(connection: &Connection, client: &Pubkey) -> bool {
+    let attempt = async {
+        let mut stream = connection.accept_uni().await.ok()?;
+        let proof = stream
+            .read_to_end(solana_tls_utils::CHANNEL_PROOF_LEN)
+            .await
+            .ok()?;
+        Some(solana_tls_utils::verify_channel_proof(
+            connection, client, &proof,
+        ))
+    };
+    timeout(CHANNEL_PROOF_TIMEOUT, attempt)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
 pub fn get_connection_stake(
     connection: &Connection,
     staked_nodes: &RwLock<StakedNodes>,
@@ -537,7 +566,43 @@ async fn setup_connection<Q, C>(
 
                 stats.total_new_connections.fetch_add(1, Ordering::Relaxed);
 
-                let mut conn_context = qos.build_connection_context(&new_connection);
+                // PoC (white paper 5.7): a client whose certificate names a
+                // staked identity has to prove it with the Falcon-512 key
+                // that identity is the hash of, on the first stream of the
+                // connection. Without the proof it is served like any
+                // unstaked client; the certificate alone buys nothing.
+                let claim = get_remote_pubkey(&new_connection).filter(|pubkey| {
+                    qos.staked_nodes()
+                        .read()
+                        .unwrap()
+                        .must_prove_identity(pubkey)
+                });
+                let identity_proven = match claim {
+                    Some(pubkey) => {
+                        // Streams are closed until the QoS admits the
+                        // connection; open one for the proof.
+                        new_connection.set_max_concurrent_uni_streams(1u32.into());
+                        let proven = receive_channel_proof(&new_connection, &pubkey).await;
+                        if proven {
+                            if INGEST_IDENTITIES_PROVEN.fetch_add(1, Ordering::Relaxed) < 5 {
+                                info!(
+                                    "ingest: {pubkey} at {from:?} proved its post-quantum \
+                                     identity key"
+                                );
+                            }
+                        } else {
+                            INGEST_IDENTITIES_UNPROVEN.fetch_add(1, Ordering::Relaxed);
+                            debug!("{pubkey} at {from:?} did not prove its channel key");
+                        }
+                        proven
+                    }
+                    None => true,
+                };
+                let mut conn_context = if identity_proven {
+                    qos.build_connection_context(&new_connection)
+                } else {
+                    qos.build_unproven_connection_context(&new_connection)
+                };
                 if let Some(cancel_connection) = qos
                     .try_add_connection(
                         client_connection_tracker,
@@ -781,9 +846,25 @@ fn handle_chunks(
     max_stream_data_bytes: u32,
 ) -> Result<StreamState, ()> {
     let n_chunks = chunks.len();
+    // PoC: an identity proof (a Falcon-512 public key and signature) is
+    // larger than a legacy transaction. A stream that begins like a proof
+    // may grow to a proof's length even where transactions may not.
+    let max_transaction_bytes = max_stream_data_bytes as usize;
+    let max_stream_data_bytes =
+        max_stream_data_bytes.max(solana_tls_utils::CHANNEL_PROOF_LEN as u32);
     for chunk in chunks {
         accum.meta.size += chunk.len();
-        if accum.meta.size > max_stream_data_bytes as usize {
+        let begins_like_proof = || {
+            let first: &[u8] = match (&accum.coalesced, accum.chunks.first()) {
+                (Some(buffer), _) => buffer,
+                (None, Some(first)) => first,
+                (None, None) => &chunk,
+            };
+            solana_tls_utils::starts_like_channel_proof(first)
+        };
+        if accum.meta.size > max_stream_data_bytes as usize
+            || (accum.meta.size > max_transaction_bytes && !begins_like_proof())
+        {
             // A peer can send multiple chunks that together exceed the
             // configured maximum data bytes receivable over one stream; reject the stream in that case.
             stats.invalid_stream_size.fetch_add(1, Ordering::Relaxed);
@@ -819,6 +900,22 @@ fn handle_chunks(
     // packet; fold it back so the single-chunk (no extra copy) path below handles it.
     if let Some(buf) = accum.coalesced.take() {
         accum.chunks.push(buf.freeze());
+    }
+
+    // PoC: a client proves its identity on a stream of its own. A server
+    // that had no reason to ask for the proof (the identity is not staked)
+    // finds it here among the transactions and drops it.
+    if accum.meta.size == solana_tls_utils::CHANNEL_PROOF_LEN {
+        let stream: Vec<u8> = accum.chunks.iter().flat_map(|chunk| chunk.iter().copied()).collect();
+        if solana_tls_utils::looks_like_channel_proof(&stream) {
+            // Not an invalid stream: the connection stays open.
+            return Ok(StreamState::Finished);
+        }
+    }
+    if accum.meta.size > max_transaction_bytes {
+        stats.invalid_stream_size.fetch_add(1, Ordering::Relaxed);
+        debug!("invalid stream size {}", accum.meta.size);
+        return Err(());
     }
 
     if accum.chunks.is_empty() {
@@ -1581,6 +1678,109 @@ pub mod test {
         );
         assert_eq!(stats.connection_removed.load(Ordering::Relaxed), 1);
         assert_eq!(stats.connection_remove_failed.load(Ordering::Relaxed), 0);
+    }
+
+    /// PoC (white paper 5.7): a client that claims a staked identity gets
+    /// that identity's standing only if it proves it, with the Falcon-512
+    /// key the identity is the hash of. A certificate naming the identity
+    /// is something anybody can make; with it but no proof, or with a proof
+    /// made with another key, the client is served as unstaked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_staked_identity_needs_channel_proof() {
+        agave_logger::setup();
+        let client_keypair = Keypair::new_falcon();
+        let identity = solana_tls_utils::ChannelIdentity::derive(&client_keypair);
+        let someone_else = solana_tls_utils::ChannelIdentity::derive(&Keypair::new_falcon());
+        let staked_nodes = StakedNodes::new(
+            Arc::new(HashMap::from([(client_keypair.pubkey(), 100_000)])),
+            HashMap::<Pubkey, u64>::default(),
+        )
+        .with_identity_proofs_required();
+        let SpawnTestServerResult {
+            join_handle,
+            receiver,
+            server_address,
+            stats,
+            cancel,
+        } = setup_quic_server(
+            Some(staked_nodes),
+            QuicStreamerConfig::default_for_tests(),
+            SwQosConfig::default(),
+        );
+        let staked = || {
+            stats
+                .connection_added_from_staked_peer
+                .load(Ordering::Relaxed)
+        };
+        let unstaked = || {
+            stats
+                .connection_added_from_unstaked_peer
+                .load(Ordering::Relaxed)
+        };
+        let send_transaction = |connection: Connection, case: &'static str| {
+            let receiver = receiver.clone();
+            async move {
+                let mut stream = connection.open_uni().await.unwrap();
+                stream.write_all(&[7u8; 100]).await.unwrap();
+                stream.finish().unwrap();
+                let start = Instant::now();
+                let batch = loop {
+                    if let Ok(batch) = receiver.try_recv() {
+                        break batch;
+                    }
+                    assert!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "{case}: the transaction did not arrive"
+                    );
+                    sleep(Duration::from_millis(20)).await;
+                };
+                assert_eq!(batch.len(), 1);
+                connection
+            }
+        };
+
+        // With the proof: staked. The proof itself is not handed on as a
+        // transaction.
+        let (proven_before, unproven_before) = (
+            INGEST_IDENTITIES_PROVEN.load(Ordering::Relaxed),
+            INGEST_IDENTITIES_UNPROVEN.load(Ordering::Relaxed),
+        );
+        let connection = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        assert!(identity.send_proof(&connection).await);
+        let connection = send_transaction(connection, "with proof").await;
+        assert_eq!((staked(), unstaked()), (1, 0));
+        assert_eq!(INGEST_IDENTITIES_PROVEN.load(Ordering::Relaxed), proven_before + 1);
+        connection.close(0u32.into(), b"done");
+
+        // A proof made with another node's key (which hashes to that
+        // node's identity, not the one claimed): unstaked.
+        let connection = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        assert!(someone_else.send_proof(&connection).await);
+        let connection = send_transaction(connection, "wrong proof").await;
+        assert_eq!((staked(), unstaked()), (1, 1));
+        connection.close(0u32.into(), b"done");
+
+        // No proof at all (what an upstream client, or someone who forged
+        // the certificate, would do): unstaked, after the server has waited
+        // for the proof.
+        let connection = make_client_endpoint(&server_address, Some(&client_keypair)).await;
+        sleep(CHANNEL_PROOF_TIMEOUT + Duration::from_millis(300)).await;
+        let connection = send_transaction(connection, "no proof").await;
+        assert_eq!((staked(), unstaked()), (1, 2));
+        assert_eq!(INGEST_IDENTITIES_UNPROVEN.load(Ordering::Relaxed), unproven_before + 2);
+        connection.close(0u32.into(), b"done");
+
+        // An identity without stake sends a proof anyway: nobody asked for
+        // it, and it is dropped, not treated as a transaction.
+        let stranger = Keypair::new_falcon();
+        let connection = make_client_endpoint(&server_address, Some(&stranger)).await;
+        assert!(solana_tls_utils::ChannelIdentity::derive(&stranger).send_proof(&connection).await);
+        let connection = send_transaction(connection, "unregistered").await;
+        assert!(receiver.try_recv().is_err(), "the proof was handed on as a transaction");
+        connection.close(0u32.into(), b"done");
+
+        cancel.cancel();
+        join_handle.await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

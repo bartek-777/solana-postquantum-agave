@@ -253,10 +253,16 @@ impl ConnectionContext for SimpleQosConnectionContext {
     }
 }
 
-impl QosController<SimpleQosConnectionContext> for SimpleQos {
-    fn build_connection_context(&self, connection: &Connection) -> SimpleQosConnectionContext {
+impl SimpleQos {
+    /// The context for a connection whose client is known to hold `stake`
+    /// (identity, stake, total stake), or is treated as unstaked.
+    fn connection_context(
+        &self,
+        connection: &Connection,
+        stake: Option<(Pubkey, u64, u64)>,
+    ) -> SimpleQosConnectionContext {
         let (peer_type, remote_pubkey, _total_stake) =
-            get_connection_stake(connection, &self.staked_nodes).map_or(
+            stake.map_or(
                 (ConnectionPeerType::Unstaked, None, 0),
                 |(pubkey, stake, total_stake)| {
                     (ConnectionPeerType::Staked(stake), Some(pubkey), total_stake)
@@ -270,6 +276,23 @@ impl QosController<SimpleQosConnectionContext> for SimpleQos {
             last_update: Arc::new(AtomicU64::new(timing::timestamp())),
             stream_counter: None,
         }
+    }
+}
+
+impl QosController<SimpleQosConnectionContext> for SimpleQos {
+    fn build_connection_context(&self, connection: &Connection) -> SimpleQosConnectionContext {
+        self.connection_context(connection, get_connection_stake(connection, &self.staked_nodes))
+    }
+
+    fn build_unproven_connection_context(
+        &self,
+        connection: &Connection,
+    ) -> SimpleQosConnectionContext {
+        self.connection_context(connection, None)
+    }
+
+    fn staked_nodes(&self) -> &RwLock<StakedNodes> {
+        &self.staked_nodes
     }
 
     fn has_sufficient_stake(&self, context: &SimpleQosConnectionContext) -> bool {
