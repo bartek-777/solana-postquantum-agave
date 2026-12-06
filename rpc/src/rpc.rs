@@ -2849,6 +2849,22 @@ pub mod rpc_minimal {
         #[rpc(meta, name = "getIdentity")]
         fn get_identity(&self, meta: Self::Metadata) -> Result<RpcIdentity>;
 
+        /// PoC (white paper 5.7): proof that the newest block this node
+        /// can prove final is final, for verifiers outside the cluster:
+        /// the notarization (and finalization) votes with each signer's
+        /// one-time public key and Merkle path to its on-chain key root.
+        /// `null` until the node has seen a block finalized.
+        #[rpc(meta, name = "getFinalizationProof")]
+        fn get_finalization_proof(
+            &self,
+            meta: Self::Metadata,
+        ) -> Result<Option<serde_json::Value>>;
+
+        /// PoC (white paper definition 53): proofs this node holds that a
+        /// validator signed two different blocks for one slot.
+        #[rpc(meta, name = "getEquivocationProofs")]
+        fn get_equivocation_proofs(&self, meta: Self::Metadata) -> Result<Vec<serde_json::Value>>;
+
         #[rpc(meta, name = "getSlot")]
         fn get_slot(&self, meta: Self::Metadata, config: Option<RpcContextConfig>) -> Result<Slot>;
 
@@ -2941,6 +2957,47 @@ pub mod rpc_minimal {
             Ok(RpcIdentity {
                 identity: meta.cluster_info.id().to_string(),
             })
+        }
+
+        fn get_equivocation_proofs(&self, meta: Self::Metadata) -> Result<Vec<serde_json::Value>> {
+            debug!("get_equivocation_proofs rpc request received");
+            let store = agave_votor_messages::ax::finality::evidence_for(
+                &meta.cluster_info.id().to_bytes(),
+            );
+            let proofs = store.lock().unwrap().proofs();
+            Ok(proofs
+                .iter()
+                .map(|proof| {
+                    serde_json::json!({
+                        "slot": proof.slot,
+                        "validator": bs58::encode(proof.validator()).into_string(),
+                        "firstBlockId": bs58::encode(proof.first.0).into_string(),
+                        "secondBlockId": bs58::encode(proof.second.0).into_string(),
+                        "proof": BASE64_STANDARD.encode(proof.to_bytes()),
+                    })
+                })
+                .collect())
+        }
+
+        fn get_finalization_proof(
+            &self,
+            meta: Self::Metadata,
+        ) -> Result<Option<serde_json::Value>> {
+            debug!("get_finalization_proof rpc request received");
+            let collector = agave_votor_messages::ax::finality::collector_for(
+                &meta.cluster_info.id().to_bytes(),
+            );
+            let proof = collector.lock().unwrap().latest();
+            Ok(proof.map(|proof| {
+                serde_json::json!({
+                    "slot": proof.slot,
+                    "blockId": bs58::encode(proof.block_id).into_string(),
+                    "notarizeVotes": proof.notarize.len(),
+                    "notarizeApprovals": proof.approvals.len(),
+                    "finalizeVotes": proof.finalize.len(),
+                    "proof": BASE64_STANDARD.encode(proof.to_bytes()),
+                })
+            }))
         }
 
         fn get_slot(&self, meta: Self::Metadata, config: Option<RpcContextConfig>) -> Result<Slot> {
@@ -4552,6 +4609,14 @@ where
         .map(|output| (wire_output, output))
 }
 
+/// PoC: the fork's signature rule (Falcon-512 except simple votes), applied
+/// to the transaction exactly as it arrived on the wire.
+fn pq_verification_error(wire_transaction: &[u8]) -> Option<TransactionError> {
+    let config = solana_runtime_transaction::sanitize_config::sanitize_config();
+    (!agave_pq_auth::verify_wire_transaction(wire_transaction, &config))
+        .then_some(TransactionError::SignatureFailure)
+}
+
 fn sanitize_transaction(
     transaction: VersionedTransaction,
     address_loader: impl AddressLoader,
@@ -4609,14 +4674,6 @@ pub fn create_test_transaction_entries(
 
 #[cfg(feature = "dev-context-only-utils")]
 pub fn populate_blockstore_for_tests(
-/// PoC: the fork's signature rule (Falcon-512 except simple votes), applied
-/// to the transaction exactly as it arrived on the wire.
-fn pq_verification_error(wire_transaction: &[u8]) -> Option<TransactionError> {
-    let config = solana_runtime_transaction::sanitize_config::sanitize_config();
-    (!agave_pq_auth::verify_wire_transaction(wire_transaction, &config))
-        .then_some(TransactionError::SignatureFailure)
-}
-
     entries: Vec<Entry>,
     bank: Arc<Bank>,
     blockstore: Arc<Blockstore>,
