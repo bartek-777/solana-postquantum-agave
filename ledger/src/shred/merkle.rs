@@ -1199,7 +1199,11 @@ fn finish_erasure_batch(
         let proof = tree.make_merkle_proof(index, erasure_batch_size);
         shred.set_merkle_proof(proof)?;
         shred.set_signature(signature);
-        debug_assert!(shred.verify(&keypair.pubkey()));
+        // PoC: a node identity of this fork (a Falcon-512 key hash) has no
+        // 64-byte signature and leaves the field zero. Under Alpenglow
+        // nothing reads it: fragments are authenticated hop by hop and the
+        // block by the leader's commitment (white paper 5.3).
+        debug_assert!(keypair.is_falcon() || shred.verify(&keypair.pubkey()));
         debug_assert_matches!(shred.sanitize(), Ok(()));
         #[cfg(debug_assertions)]
         {

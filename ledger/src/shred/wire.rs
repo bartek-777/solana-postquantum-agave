@@ -15,6 +15,7 @@ use {
     solana_hash::Hash,
     solana_keypair::Keypair,
     solana_perf::packet::{PacketRef, PacketRefMut},
+    solana_pubkey::Pubkey,
     solana_signature::{SIGNATURE_BYTES, Signature},
     solana_signer::Signer,
     std::ops::Range,
@@ -73,6 +74,52 @@ pub(crate) fn get_signature(shred: &[u8]) -> Option<Signature> {
 }
 
 pub(crate) const SIGNATURE_RANGE: Range<usize> = 0..SIGNATURE_BYTES;
+
+/// PoC (white paper 5.3): on the wire, the 64 bytes that upstream hold the
+/// leader's signature carry a 32-byte MAC tag followed by the identity of
+/// the node that sent the shred; see `solana_turbine::fragment_auth`.
+pub fn get_fragment_auth(shred: &[u8]) -> Option<([u8; 32], Pubkey)> {
+    let field = shred.get(SIGNATURE_RANGE)?;
+    let (tag, sender) = field.split_at_checked(32)?;
+    Some((tag.try_into().ok()?, Pubkey::try_from(sender).ok()?))
+}
+
+/// PoC: writes the fragment authentication field of a shred.
+pub fn set_fragment_auth(shred: &mut [u8], tag: &[u8; 32], sender: &Pubkey) -> Option<()> {
+    let field = shred.get_mut(SIGNATURE_RANGE)?;
+    let (tag_bytes, sender_bytes) = field.split_at_mut_checked(32)?;
+    tag_bytes.copy_from_slice(tag);
+    sender_bytes.copy_from_slice(sender.as_ref());
+    Some(())
+}
+
+/// PoC: blanks the fragment authentication field once it has been checked,
+/// so that a stored shred does not depend on who delivered it.
+pub fn clear_fragment_auth(shred: &mut [u8]) -> Option<()> {
+    shred.get_mut(SIGNATURE_RANGE)?.fill(0);
+    Some(())
+}
+
+/// Runs `f` on the shred held in `packet`, copying the buffer first if the
+/// packet is backed by immutable `Bytes`.
+pub fn with_shred_mut<T>(
+    packet: &mut PacketRefMut,
+    f: impl FnOnce(&mut [u8]) -> T,
+) -> Result<T, Error> {
+    match packet {
+        PacketRefMut::Packet(packet) => {
+            let shred = get_shred_mut(packet.buffer_mut()).ok_or(Error::InvalidPacketSize)?;
+            Ok(f(shred))
+        }
+        PacketRefMut::Bytes(packet) => {
+            let mut buffer = packet.buffer().to_vec();
+            let shred = get_shred_mut(&mut buffer).ok_or(Error::InvalidPacketSize)?;
+            let out = f(shred);
+            packet.set_buffer(buffer);
+            Ok(out)
+        }
+    }
+}
 
 #[inline]
 pub(super) fn get_shred_variant(shred: &[u8]) -> Result<ShredVariant, Error> {
