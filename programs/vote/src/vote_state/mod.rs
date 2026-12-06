@@ -9,7 +9,7 @@ use {
     handler::{VoteStateHandler, VoteStateTargetVersion},
     log::*,
     solana_account::{AccountSharedData, WritableAccount},
-    solana_bls_signatures::{VerifiableProofOfPossession, keypair::Keypair as BLSKeypair},
+    solana_bls_signatures::keypair::Keypair as BLSKeypair,
     solana_clock::{Clock, Epoch, Slot},
     solana_epoch_schedule::EpochSchedule,
     solana_hash::Hash,
@@ -1031,6 +1031,7 @@ fn verify_authorized_signer<S: std::hash::BuildHasher>(
 // solana-bls-signatures crate.
 const POP_MESSAGE_SIZE: usize = 9 + size_of::<Pubkey>();
 
+#[allow(dead_code)] // PoC: no proof of possession is verified any more
 pub(crate) fn generate_pop_message(vote_account_pubkey: &Pubkey) -> [u8; POP_MESSAGE_SIZE] {
     const LABEL_LEN: usize = 9;
     const PUBKEY_LEN: usize = size_of::<Pubkey>();
@@ -1064,10 +1065,22 @@ where
     // Consume CUs for BLS verification (SIMD-0387).
     consume_pop_compute_units()?;
 
-    let message = generate_pop_message(vote_account_pubkey);
-    bls_proof_of_possession_compressed_bytes
-        .verify(bls_pubkey_compressed_bytes, Some(&message))
-        .map_err(|_| InstructionError::InvalidArgument)
+    // PoC: this chain takes no elliptic-curve key. The field must hold the
+    // vote account's voter key tag (see `agave_ax_sig::votes::voter_key_id`):
+    // a value anyone can compute, so there is nothing to prove possession
+    // of and the proof bytes are not read. A BLS public key is refused.
+    let _ = bls_proof_of_possession_compressed_bytes;
+    if *bls_pubkey_compressed_bytes == voter_key_id(vote_account_pubkey) {
+        Ok(())
+    } else {
+        Err(InstructionError::InvalidArgument)
+    }
+}
+
+/// PoC: the value this fork keeps in a vote account where upstream keeps the
+/// authorized voter's BLS public key.
+pub fn voter_key_id(vote_account_pubkey: &Pubkey) -> [u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE] {
+    agave_ax_sig::votes::voter_key_id(&vote_account_pubkey.to_bytes())
 }
 
 /// Withdraw funds from the vote account
@@ -1404,8 +1417,12 @@ pub fn create_bls_pubkey_and_proof_of_possession(
     [u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
     [u8; BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
 ) {
-    let bls_keypair = BLSKeypair::new();
-    create_bls_proof_of_possession(vote_account_pubkey, &bls_keypair)
+    // PoC: the voter key tag, with an empty proof (see
+    // `verify_bls_proof_of_possession`).
+    (
+        voter_key_id(vote_account_pubkey),
+        [0; BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
+    )
 }
 
 pub fn create_bls_proof_of_possession(
@@ -1415,13 +1432,9 @@ pub fn create_bls_proof_of_possession(
     [u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
     [u8; BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
 ) {
-    let bls_pubkey_bytes = bls_keypair.public.to_bytes_compressed();
-    let message = generate_pop_message(vote_account_pubkey);
-
-    let proof_of_possession = bls_keypair.proof_of_possession(Some(&message));
-    let proof_of_possession_bytes = proof_of_possession.to_bytes_compressed();
-
-    (bls_pubkey_bytes, proof_of_possession_bytes)
+    // PoC: no BLS key goes on chain; the key pair is ignored.
+    let _ = bls_keypair;
+    create_bls_pubkey_and_proof_of_possession(vote_account_pubkey)
 }
 
 #[allow(clippy::arithmetic_side_effects)]

@@ -53,16 +53,26 @@ pub struct BLSPubkeyToRankMap {
     total_stake: NonZero<u64>,
 }
 
+/// PoC: no BLS key is read from chain. The 48-byte field of a vote account
+/// holds a tag (`agave_ax_sig::votes::voter_key_id`), not a key, and is used
+/// here only as "this account takes part in consensus" and to break ties in
+/// the ranking. The `bls_pubkey` of every entry is the same fixed
+/// placeholder, kept so that the BLS-shaped types inherited from upstream
+/// still have a value; nothing verifies anything with it.
 pub(crate) fn bls_pubkey_compressed_bytes_to_bls_pubkey(
     bls_pubkey_compressed_bytes: [u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
 ) -> Option<(BLSPubkeyCompressed, PopVerified<BLSPubkeyAffine>)> {
-    let bls_pubkey_compressed: BLSPubkeyCompressed =
-        wincode::deserialize(&bls_pubkey_compressed_bytes).ok()?;
-    let bls_pubkey_affine = BLSPubkeyAffine::try_from(bls_pubkey_compressed).ok()?;
-    // It is safe to use `new_unchecked` here because data coming from the vote
-    // state has already had its PoP verified.
-    let bls_pubkey_pop_verified = unsafe { PopVerified::new_unchecked(bls_pubkey_affine) };
-    Some((bls_pubkey_compressed, bls_pubkey_pop_verified))
+    static PLACEHOLDER: std::sync::LazyLock<PopVerified<BLSPubkeyAffine>> =
+        std::sync::LazyLock::new(|| {
+            solana_bls_signatures::keypair::Keypair::derive(&[0x5a; 32])
+                .expect("fixed input")
+                .public
+        });
+    // An all-zero field is upstream's "no key".
+    if bls_pubkey_compressed_bytes == [0u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE] {
+        return None;
+    }
+    Some((BLSPubkeyCompressed(bls_pubkey_compressed_bytes), *PLACEHOLDER))
 }
 
 impl BLSPubkeyToRankMap {

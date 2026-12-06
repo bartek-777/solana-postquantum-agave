@@ -273,9 +273,13 @@ fn add_validator_accounts(
             AccountSharedData::new(lamports, 0, &system_program::id()),
         );
 
+        // PoC: no BLS key goes on chain. Where the caller named one, the
+        // field gets the vote account's voter key tag (not a key); see
+        // `vote_state::voter_key_id`. This tool does not create the
+        // validator's Ax key accounts (that needs its voter secret).
         let bls_pubkey_compressed_bytes = bls_pubkeys_iter
             .next()
-            .map(|bls_pubkey| bls_pubkey.0)
+            .map(|_bls_pubkey| vote_state::voter_key_id(vote_pubkey))
             .unwrap_or([0u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE]);
         // Vote account needs enough lamports for rent exemption plus VAT
         let vote_account_lamports =
