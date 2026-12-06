@@ -81,6 +81,7 @@ impl ShredFetchStage {
                 ServeRepair::handle_repair_response_pings(
                     &repair_context.repair_socket,
                     &keypair,
+                    &repair_context.cluster_info.identity_keys(),
                     &mut packet_batch,
                     &mut shred_filter_ctx.stats,
                 );

@@ -33,7 +33,6 @@ use {
     log::{debug, info},
     solana_clock::Slot,
     solana_gossip::ping_pong::{Ping, Pong},
-    solana_keypair::signable::Signable,
     solana_ledger::{
         blockstore::{Blockstore, BlockstoreError, CompletedSlotsReceiver, SlotMeta},
         blockstore_meta::BlockLocation,
@@ -413,6 +412,7 @@ impl BlockIdRepairService {
             state,
             throttle,
             &context.repair_info.cluster_info.keypair(),
+            &context.repair_info.cluster_info.identity_keys(),
             context.sockets.block_id_repair_socket.as_ref(),
         );
 
@@ -478,6 +478,7 @@ impl BlockIdRepairService {
         state: &mut RepairState,
         throttle: &mut DynamicPacketToProcessThreshold,
         keypair: &solana_keypair::Keypair,
+        keys: &solana_gossip::identity::IdentityKeys,
         block_id_repair_socket: &UdpSocket,
     ) {
         let Some(packet_batch) = pending_response.or_else(|| response_receiver.try_recv().ok())
@@ -513,6 +514,7 @@ impl BlockIdRepairService {
                     my_pubkey,
                     packet,
                     keypair,
+                    keys,
                     block_id_repair_socket,
                     state,
                 );
@@ -530,6 +532,7 @@ impl BlockIdRepairService {
         my_pubkey: &Pubkey,
         packet: PacketRef<'_>,
         keypair: &solana_keypair::Keypair,
+        keys: &solana_gossip::identity::IdentityKeys,
         block_id_repair_socket: &UdpSocket,
         state: &mut RepairState,
     ) {
@@ -554,6 +557,7 @@ impl BlockIdRepairService {
                 addr,
                 ping,
                 keypair,
+                keys,
                 block_id_repair_socket,
                 state,
             );
@@ -673,6 +677,7 @@ impl BlockIdRepairService {
         addr: SocketAddr,
         ping: &Ping<N>,
         keypair: &solana_keypair::Keypair,
+        keys: &solana_gossip::identity::IdentityKeys,
         block_id_repair_socket: &UdpSocket,
         state: &mut RepairState,
     ) {
@@ -682,7 +687,7 @@ impl BlockIdRepairService {
             state.response_stats.unexpected_ping_responses += 1;
             return;
         }
-        if !ping.verify() {
+        if !ping.verify(keys) {
             debug!("{my_pubkey}: Received invalid ping challenge from {addr}, ignoring");
             state.response_stats.invalid_packets += 1;
             return;

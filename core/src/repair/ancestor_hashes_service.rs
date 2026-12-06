@@ -19,8 +19,8 @@ use {
     crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded},
     dashmap::{DashMap, mapref::entry::Entry::Occupied},
     solana_clock::Slot,
-    solana_gossip::{contact_info::Protocol, ping_pong::Pong},
-    solana_keypair::{Keypair, Signer, signable::Signable},
+    solana_gossip::{contact_info::Protocol, identity::IdentityKeys, ping_pong::Pong},
+    solana_keypair::{Keypair, Signer},
     solana_ledger::blockstore::Blockstore,
     solana_perf::packet::{PacketBatch, PacketRef, packet_config},
     solana_pubkey::Pubkey,
@@ -251,6 +251,7 @@ impl AncestorHashesService {
                         &ancestor_duplicate_slots_sender,
                         &retryable_slots_sender,
                         &keypair,
+                        &cluster_info.identity_keys(),
                         &ancestor_socket,
                     );
                     match result {
@@ -281,6 +282,7 @@ impl AncestorHashesService {
         ancestor_duplicate_slots_sender: &AncestorDuplicateSlotsSender,
         retryable_slots_sender: &RetryableSlotsSender,
         keypair: &Keypair,
+        keys: &IdentityKeys,
         ancestor_socket: &UdpSocket,
     ) -> Result<(), RecvTimeoutError> {
         let timeout = Duration::new(1, 0);
@@ -311,6 +313,7 @@ impl AncestorHashesService {
                 ancestor_duplicate_slots_sender,
                 retryable_slots_sender,
                 keypair,
+                keys,
                 ancestor_socket,
             );
         }
@@ -327,6 +330,7 @@ impl AncestorHashesService {
         ancestor_duplicate_slots_sender: &AncestorDuplicateSlotsSender,
         retryable_slots_sender: &RetryableSlotsSender,
         keypair: &Keypair,
+        keys: &IdentityKeys,
         ancestor_socket: &UdpSocket,
     ) {
         packet_batch.iter().for_each(|packet| {
@@ -337,6 +341,7 @@ impl AncestorHashesService {
                 outstanding_requests,
                 blockstore,
                 keypair,
+                keys,
                 ancestor_socket,
             );
             if let Some(ancestor_request_decision) = ancestor_request_decision {
@@ -359,6 +364,7 @@ impl AncestorHashesService {
         outstanding_requests: &RwLock<OutstandingAncestorHashesRepairs>,
         blockstore: &Blockstore,
         keypair: &Keypair,
+        keys: &IdentityKeys,
         ancestor_socket: &UdpSocket,
     ) -> Option<AncestorRequestDecision>
     where
@@ -444,7 +450,7 @@ impl AncestorHashesService {
                     stats.invalid_packets += 1;
                     return None;
                 }
-                if !ping.verify() {
+                if !ping.verify(keys) {
                     stats.ping_err_verify_count += 1;
                     return None;
                 }

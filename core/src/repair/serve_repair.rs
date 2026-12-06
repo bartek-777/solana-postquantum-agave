@@ -30,11 +30,12 @@ use {
     solana_gossip::{
         cluster_info::{ClusterInfo, ClusterInfoError},
         contact_info::{ContactInfo, Protocol},
+        identity::{self, IdentityKeys, NodeSignature, SIGNATURE_WIRE_LEN},
         ping_pong::{self, Pong},
         weighted_shuffle::WeightedShuffle,
     },
     solana_hash::{HASH_BYTES, Hash},
-    solana_keypair::{Keypair, signable::Signable},
+    solana_keypair::Keypair,
     solana_ledger::{
         blockstore_meta::BlockLocation,
         shred::{
@@ -95,8 +96,9 @@ const REPAIR_PING_TOKEN_SIZE: usize = HASH_BYTES;
 pub const REPAIR_PING_CACHE_CAPACITY: usize = 65536;
 pub const REPAIR_PING_CACHE_TTL: Duration = Duration::from_secs(1280);
 const REPAIR_PING_CACHE_OUTSTANDING_PING_TIMEOUT_MS: Range<u64> = 1000..2000;
+// PoC: a ping carries a Falcon-512 signature (a length and 666 bytes).
 pub(crate) const REPAIR_RESPONSE_SERIALIZED_PING_BYTES: usize =
-    4 /*enum discriminator*/ + PUBKEY_BYTES + REPAIR_PING_TOKEN_SIZE + SIGNATURE_BYTES;
+    4 /*enum discriminator*/ + PUBKEY_BYTES + REPAIR_PING_TOKEN_SIZE + SIGNATURE_WIRE_LEN;
 const SIGNED_REPAIR_TIME_WINDOW: Duration = Duration::from_secs(60 * 10); // 10 min
 
 #[cfg(test)]
@@ -240,7 +242,9 @@ impl RequestResponse for AncestorHashesRepairType {
     fn verify_response(&self, response: &AncestorHashesResponse) -> bool {
         match response {
             AncestorHashesResponse::Hashes(hashes) => hashes.len() <= MAX_ANCESTOR_RESPONSES,
-            AncestorHashesResponse::Ping(ping) => ping.verify(),
+            // PoC: checking a ping's signature takes the sender's key, which
+            // the handler of the response has at hand; it checks it there.
+            AncestorHashesResponse::Ping(_) => true,
         }
     }
 }
@@ -314,7 +318,9 @@ impl RequestResponse for BlockIdRepairType {
 
     fn verify_response(&self, response: &Self::Response) -> bool {
         match (self, response) {
-            (_, Self::Response::Ping { ping }) => ping.verify(),
+            // PoC: the signature is checked by the handler, which has the
+            // sender's key at hand.
+            (_, Self::Response::Ping { .. }) => true,
             (
                 Self::ParentAndFecSetCount {
                     slot: _slot,
@@ -598,7 +604,8 @@ impl solana_frozen_abi::rand::prelude::Distribution<RepairProtocol>
     }
 }
 
-const REPAIR_REQUEST_PONG_SERIALIZED_BYTES: usize = PUBKEY_BYTES + HASH_BYTES + SIGNATURE_BYTES;
+const REPAIR_REQUEST_PONG_SERIALIZED_BYTES: usize =
+    PUBKEY_BYTES + HASH_BYTES + SIGNATURE_WIRE_LEN;
 const REPAIR_REQUEST_MIN_BYTES: usize = REPAIR_REQUEST_PONG_SERIALIZED_BYTES;
 
 fn is_well_formed_repair_request(packet: &PacketRef, stats: &mut ServeRepairStats) -> bool {
@@ -1063,6 +1070,26 @@ impl ServeRepair {
                 }
             }
         };
+        // PoC (white paper 5.3): under Alpenglow a shred is accepted only
+        // with the sending node's MAC tag, so shreds served for repair are
+        // tagged for the node that asked.
+        let res = match (res, request.sender()) {
+            (Some(mut batch), Some(requester))
+                if self.migration_status.is_alpenglow_enabled()
+                    && matches!(
+                        request,
+                        RepairProtocol::WindowIndex { .. }
+                            | RepairProtocol::HighestWindowIndex { .. }
+                            | RepairProtocol::Orphan { .. }
+                            | RepairProtocol::WindowIndexForBlockId { .. }
+                    ) =>
+            {
+                solana_turbine::fragment_auth::FragmentAuth::new(self.cluster_info.id())
+                    .seal_packets(&mut batch, requester);
+                Some(batch)
+            }
+            (res, _) => res,
+        };
         Self::report_time_spent(label, &now.elapsed(), "");
         res
     }
@@ -1080,15 +1107,17 @@ impl ServeRepair {
         whitelist: &HashSet<Pubkey>,
         my_id: &Pubkey,
         socket_addr_space: &SocketAddrSpace,
+        keys: &IdentityKeys,
     ) -> Result<RepairRequestWithMeta> {
-        let Ok(request) = deserialize_request::<RepairProtocol>(&remote_request) else {
+        let Some((request, body, signature)) = split_signed_request(remote_request.buffer())
+        else {
             return Err(Error::from(RepairVerifyError::Malformed));
         };
         let from_addr = remote_request.meta().socket_addr();
         if !ContactInfo::is_valid_address(&from_addr, socket_addr_space) {
             return Err(Error::from(RepairVerifyError::Malformed));
         }
-        Self::verify_signed_packet(my_id, remote_request.buffer(), &request)?;
+        Self::verify_signed_packet(my_id, body, signature, &request, keys)?;
         if request.sender() == Some(my_id) {
             error!("self repair: from_addr={from_addr} my_id={my_id} request={request:?}");
             return Err(Error::from(RepairVerifyError::SelfRepair));
@@ -1143,6 +1172,7 @@ impl ServeRepair {
         whitelist: &HashSet<Pubkey>,
         my_id: &Pubkey,
         socket_addr_space: &SocketAddrSpace,
+        keys: &IdentityKeys,
         mut remaining_budget_estimate: usize,
         stats: &mut ServeRepairStats,
     ) -> Vec<RepairRequestWithMeta> {
@@ -1158,6 +1188,7 @@ impl ServeRepair {
                 whitelist,
                 my_id,
                 socket_addr_space,
+                keys,
             );
             match &result {
                 Ok(req) => {
@@ -1262,6 +1293,7 @@ impl ServeRepair {
                 &whitelist,
                 &my_id,
                 &socket_addr_space,
+                &self.cluster_info.identity_keys(),
                 effective_data_budget_estimate,
                 stats,
             )
@@ -1447,7 +1479,17 @@ impl ServeRepair {
             .unwrap()
     }
 
-    fn verify_signed_packet(my_id: &Pubkey, bytes: &[u8], request: &RepairProtocol) -> Result<()> {
+    /// PoC: `bytes` is the serialized request and `signature` the Falcon-512
+    /// signature that followed it in the packet (see `repair_proto_to_bytes`).
+    /// The sender's key comes from gossip; a request from a node whose key
+    /// is not known does not verify.
+    fn verify_signed_packet(
+        my_id: &Pubkey,
+        bytes: &[u8],
+        signature: &[u8],
+        request: &RepairProtocol,
+        keys: &IdentityKeys,
+    ) -> Result<()> {
         match request {
             RepairProtocol::LegacyWindowIndex
             | RepairProtocol::LegacyHighestWindowIndex
@@ -1459,7 +1501,7 @@ impl ServeRepair {
                 return Err(Error::from(RepairVerifyError::Unsigned));
             }
             RepairProtocol::Pong(pong) => {
-                if !pong.verify() {
+                if !pong.verify(keys) {
                     return Err(Error::from(RepairVerifyError::SigVerify));
                 }
             }
@@ -1495,7 +1537,12 @@ impl ServeRepair {
                     return Err(Error::from(RepairVerifyError::SigVerify));
                 };
                 let signed_data = [leading_buf, trailing_buf].concat();
-                if !header.signature.verify(from_id.as_ref(), &signed_data) {
+                if !keys.verify(
+                    from_id,
+                    identity::domain::REPAIR,
+                    &signed_data,
+                    &NodeSignature::from_bytes(signature),
+                ) {
                     return Err(Error::from(RepairVerifyError::SigVerify));
                 }
             }
@@ -1678,6 +1725,29 @@ impl ServeRepair {
         repair_stats: &mut RepairStats,
         outstanding_requests: &mut OutstandingShredRepairs,
     ) -> Result<Option<(SocketAddr, Vec<u8>)>> {
+        let request = self.repair_request_unsigned(
+            repair_info,
+            repair_request,
+            peers_cache,
+            repair_stats,
+            outstanding_requests,
+        )?;
+        Ok(request.map(|(addr, mut payload)| {
+            Self::sign_repair_request(&mut payload, &repair_info.cluster_info.keypair());
+            (addr, payload)
+        }))
+    }
+
+    /// PoC: [`Self::repair_request`] without the signature, which the
+    /// caller adds with [`Self::sign_repair_request`].
+    pub(crate) fn repair_request_unsigned(
+        &self,
+        repair_info: &RepairInfo,
+        repair_request: ShredRepairType,
+        peers_cache: &mut LruCache<Slot, RepairPeers>,
+        repair_stats: &mut RepairStats,
+        outstanding_requests: &mut OutstandingShredRepairs,
+    ) -> Result<Option<(SocketAddr, Vec<u8>)>> {
         let identity_keypair = repair_info.cluster_info.keypair();
         // find a peer that appears to be accepting replication and has the desired slot, as indicated
         // by a valid tvu port location
@@ -1705,7 +1775,7 @@ impl ServeRepair {
             timestamp(),
             Some(location),
         );
-        let out = self.map_repair_request(
+        let out = self.map_repair_request_unsigned(
             &repair_request,
             &peer.pubkey,
             repair_stats,
@@ -1813,6 +1883,25 @@ impl ServeRepair {
         nonce: Nonce,
         identity_keypair: &Keypair,
     ) -> Result<Vec<u8>> {
+        let mut payload = self.map_repair_request_unsigned(
+            repair_request,
+            repair_peer_id,
+            repair_stats,
+            nonce,
+            identity_keypair,
+        )?;
+        Self::sign_repair_request(&mut payload, identity_keypair);
+        Ok(payload)
+    }
+
+    fn map_repair_request_unsigned(
+        &self,
+        repair_request: &ShredRepairType,
+        repair_peer_id: &Pubkey,
+        repair_stats: &mut RepairStats,
+        nonce: Nonce,
+        identity_keypair: &Keypair,
+    ) -> Result<Vec<u8>> {
         let header = RepairRequestHeader {
             signature: Signature::default(),
             sender: identity_keypair.pubkey(),
@@ -1861,7 +1950,7 @@ impl ServeRepair {
                 block_id: *block_id,
             },
         };
-        Self::repair_proto_to_bytes(&request_proto, identity_keypair)
+        Self::repair_proto_to_unsigned_bytes(&request_proto)
     }
 
     /// Transforms a [`BlockIdRepairType`] into a signed repair protocol message.
@@ -1907,6 +1996,7 @@ impl ServeRepair {
     pub(crate) fn handle_repair_response_pings(
         repair_socket: &UdpSocket,
         keypair: &Keypair,
+        keys: &IdentityKeys,
         packet_batch: &mut PacketBatch,
         stats: &mut ShredFetchStats,
     ) {
@@ -1918,7 +2008,7 @@ impl ServeRepair {
             if let Some(data) = packet.data(..)
                 && let Ok(RepairResponse::Ping(ping)) = wincode::deserialize(data)
             {
-                if !ping.verify() {
+                if !ping.verify(keys) {
                     // Do _not_ set `discard` to allow shred processing to attempt to
                     // handle the packet.
                     // Ping error count may include false posities for shreds of size
@@ -1946,13 +2036,35 @@ impl ServeRepair {
         }
     }
 
+    /// PoC: the request, followed by the sender's Falcon-512 signature
+    /// (666 bytes) over the request without the 64-byte signature field of
+    /// its header. That field is what upstream's Ed25519 signature filled;
+    /// it stays in the layout, zeroed, so that the offsets every other part
+    /// of the request is read at do not move.
     pub fn repair_proto_to_bytes(request: &RepairProtocol, keypair: &Keypair) -> Result<Vec<u8>> {
+        let mut payload = Self::repair_proto_to_unsigned_bytes(request)?;
+        Self::sign_repair_request(&mut payload, keypair);
+        Ok(payload)
+    }
+
+    /// PoC: the request without the signature that has to follow it; see
+    /// [`Self::sign_repair_request`].
+    pub(crate) fn repair_proto_to_unsigned_bytes(request: &RepairProtocol) -> Result<Vec<u8>> {
         debug_assert!(request.supports_signature());
         let mut payload = serialize(&request)?;
-        let signable_data = [&payload[..4], &payload[4 + SIGNATURE_BYTES..]].concat();
-        let signature = keypair.sign_message(&signable_data[..]);
-        payload[4..4 + SIGNATURE_BYTES].copy_from_slice(signature.as_ref());
+        payload[4..4 + SIGNATURE_BYTES].fill(0);
         Ok(payload)
+    }
+
+    /// PoC: appends the sender's signature to an unsigned request. A
+    /// Falcon-512 signature takes around half a millisecond, some fifty
+    /// times an Ed25519 one, and a node that is catching up sends hundreds
+    /// of requests per pass; signing is a separate step so that a batch can
+    /// be signed on several cores.
+    pub(crate) fn sign_repair_request(payload: &mut Vec<u8>, keypair: &Keypair) {
+        let signable_data = [&payload[..4], &payload[4 + SIGNATURE_BYTES..]].concat();
+        let signature = NodeSignature::new(keypair, identity::domain::REPAIR, &signable_data);
+        payload.extend_from_slice(signature.as_bytes());
     }
 
     fn repair_peers(
@@ -1976,6 +2088,24 @@ impl ServeRepair {
             self.cluster_info.repair_peers(slot)
         }
     }
+}
+
+/// PoC: splits a received repair request into the request, its serialized
+/// bytes and the signature that follows them. A pong has its signature
+/// inside and nothing after it.
+fn split_signed_request(buffer: &[u8]) -> Option<(RepairProtocol, &[u8], &[u8])> {
+    let exact = |bytes: &[u8]| {
+        wincode::config::deserialize_exact::<RepairProtocol, _>(bytes, PacketConfig::new()).ok()
+    };
+    if let Some(body_len) = buffer.len().checked_sub(identity::SIGNATURE_LEN) {
+        let (body, signature) = buffer.split_at(body_len);
+        if let Some(request) = exact(body)
+            && request.supports_signature()
+        {
+            return Some((request, body, signature));
+        }
+    }
+    exact(buffer).map(|request| (request, buffer, &buffer[buffer.len()..]))
 }
 
 pub(crate) fn deserialize_request<T>(

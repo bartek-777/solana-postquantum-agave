@@ -18,6 +18,13 @@ use {
     std::{net::SocketAddr, sync::Arc},
 };
 
+/// PoC, for tests: the slots this handler has answered with a tampered
+/// shred. Only a plain "send me this shred" request is tampered with; a
+/// request by block id is answered honestly, so how many slots end up here
+/// depends on how the requester happens to fetch them.
+pub static TAMPERED_SLOTS_SERVED: std::sync::Mutex<std::collections::BTreeSet<Slot>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 #[derive(Copy, Clone, Debug, Default)]
 pub struct MaliciousRepairConfig {
     /// If set, respond maliciously for slots where `slot % frequency == 0`
@@ -167,6 +174,7 @@ impl RepairHandler for MaliciousRepairHandler {
                     "Responding with equivocating shred in slot {slot} index {shred_index} to \
                      {dest}"
                 );
+                TAMPERED_SLOTS_SERVED.lock().unwrap().insert(slot);
                 return repair_response_packet_from_bytes(equivocating_shred, dest, nonce);
             }
         }

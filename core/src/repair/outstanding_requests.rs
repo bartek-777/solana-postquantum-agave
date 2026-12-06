@@ -7,6 +7,12 @@ use {
 
 pub const DEFAULT_REQUEST_EXPIRATION_MS: u64 = 60_000;
 
+/// PoC counter, read by tests: repair responses that did not match what was
+/// asked for (for a request by block id that includes a shred whose Merkle
+/// root is not the block's) and were dropped unread.
+pub static REPAIR_RESPONSES_REFUSED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 pub struct OutstandingRequests<T, U = ()> {
     requests: LruCache<Nonce, RequestStatus<T, U>>,
 }
@@ -71,8 +77,14 @@ where
                 return None;
             }
 
-            if now >= status.expire_timestamp || !status.request.verify_response(response) {
-                // Invalid/expired response should invalidate this nonce.
+            if now >= status.expire_timestamp {
+                // Expired response should invalidate this nonce.
+                should_delete = true;
+                return None;
+            }
+            if !status.request.verify_response(response) {
+                // Invalid response should invalidate this nonce.
+                REPAIR_RESPONSES_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 should_delete = true;
                 return None;
             }

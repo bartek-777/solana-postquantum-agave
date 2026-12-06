@@ -818,13 +818,13 @@ impl RepairService {
         repair_metrics: &mut RepairMetrics,
     ) {
         let mut build_batch_us = Measure::start("build_batch_us");
-        let batch: Vec<(Vec<u8>, SocketAddr)> = {
+        let mut batch: Vec<(Vec<u8>, SocketAddr)> = {
             let mut outstanding_requests = outstanding_requests.write().unwrap();
             repairs
                 .into_iter()
                 .filter_map(|repair_request| {
                     let (to, req) = serve_repair
-                        .repair_request(
+                        .repair_request_unsigned(
                             repair_info,
                             repair_request,
                             peers_cache,
@@ -836,6 +836,18 @@ impl RepairService {
                 })
                 .collect()
         };
+        // PoC: every request carries the node's Falcon-512 signature. Signed
+        // one after another, a full batch would take longer than the time
+        // after which a request is repeated, and the node would then ask
+        // for the same shreds over and over; so the batch is signed on all
+        // cores.
+        {
+            use rayon::prelude::*;
+            let identity_keypair = repair_info.cluster_info.keypair();
+            batch.par_iter_mut().for_each(|(request, _)| {
+                ServeRepair::sign_repair_request(request, &identity_keypair);
+            });
+        }
         build_batch_us.stop();
 
         let mut send_batch_us = Measure::start("send_batch_us");
