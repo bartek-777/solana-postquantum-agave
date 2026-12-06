@@ -1,0 +1,24 @@
+[package]
+name = "solana-ax-keys-program"
+description = "PoC: built-in program that records validators' Ax key roots and post-quantum channel keys"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+publish = false
+
+[lib]
+crate-type = ["lib"]
+name = "solana_ax_keys_program"
+
+[features]
+agave-unstable-api = []
+
+[dependencies]
+agave-ax-sig = { workspace = true }
+agave-pq-auth = { workspace = true }
+solana-instruction-error = { workspace = true }
+solana-program-runtime = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-sdk-ids = { workspace = true }
+solana-transaction-context = { workspace = true }
+solana-vote = { workspace = true }
