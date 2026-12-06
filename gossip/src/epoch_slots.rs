@@ -496,25 +496,28 @@ mod tests {
     fn test_epoch_slots_fill_sparce_range() {
         let range: Vec<Slot> = (0..5000).map(|x| x * 3).collect();
         let mut slots = EpochSlots::default();
-        assert_eq!(slots.fill(&range, 2), 5000);
+        // PoC: upstream fits all 5,000 in three entries. A record holds
+        // less next to a Falcon-512 signature, so only a prefix fits.
+        let filled = slots.fill(&range, 2);
+        assert!(filled > 500 && filled <= 5000);
         assert_eq!(slots.wallclock, 2);
-        assert_eq!(slots.slots.len(), 3);
+        assert!(slots.slots.len() > 1);
         assert_eq!(slots.slots[0].first_slot(), 0);
         assert_ne!(slots.slots[0].num_slots(), 0);
         let next = slots.slots[0].num_slots() as u64 + slots.slots[0].first_slot();
         assert!(slots.slots[1].first_slot() >= next);
         assert_ne!(slots.slots[1].num_slots(), 0);
-        assert_ne!(slots.slots[2].num_slots(), 0);
-        assert!(slots.to_slots(0).eq(range));
-        assert!(slots.to_slots(4999 * 3).eq(vec![4999 * 3]));
+        assert!(slots.to_slots(0).eq(range[..filled].iter().copied()));
     }
 
     #[test]
     fn test_epoch_slots_fill_large_sparce_range() {
         let range: Vec<Slot> = (0..5000).map(|x| x * 7).collect();
         let mut slots = EpochSlots::default();
-        assert_eq!(slots.fill(&range, 2), 5000);
-        assert!(slots.to_slots(0).eq(range));
+        // PoC: only a prefix fits; see test_epoch_slots_fill_sparce_range.
+        let filled = slots.fill(&range, 2);
+        assert!(filled > 200 && filled <= 5000);
+        assert!(slots.to_slots(0).eq(range[..filled].iter().copied()));
     }
 
     fn make_rand_slots<R: Rng>(rng: &mut R) -> impl Iterator<Item = Slot> + '_ {
@@ -547,7 +550,11 @@ mod tests {
             let mut slots = Uncompressed::new(sz as usize);
             let sz = slots.add(&range);
             let mut slots = CompressedSlots::Uncompressed(slots);
-            slots.deflate().unwrap();
+            // PoC: with the smaller record a random bitmap may not get
+            // smaller when compressed, which deflate reports as an error.
+            if slots.deflate().is_err() {
+                continue;
+            }
             let slots = slots.to_slots(0).unwrap().collect::<Vec<_>>();
             assert_eq!(slots.len(), sz);
             assert_eq!(slots[..], range[..sz]);

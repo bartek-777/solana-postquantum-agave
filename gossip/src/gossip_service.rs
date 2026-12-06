@@ -188,7 +188,9 @@ pub fn discover_peers(
     Vec<ContactInfo>, // all gossip peers
     Vec<ContactInfo>, // tvu peers (validators)
 )> {
-    let keypair = keypair.unwrap_or_else(Keypair::new);
+    // PoC: a node identity is the hash of a Falcon-512 key; nobody can
+    // verify what another kind of key pair signs.
+    let keypair = keypair.unwrap_or_else(Keypair::new_falcon);
     let exit = Arc::new(AtomicBool::new(false));
     let (gossip_service, ip_echo, spy_ref) = make_node(
         keypair,

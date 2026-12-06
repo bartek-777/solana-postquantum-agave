@@ -41,6 +41,8 @@ pub(crate) fn should_retain_crds_value(
     match value.data() {
         // All nodes can send ContactInfo
         CrdsData::ContactInfo(_) => true,
+        // PoC: and the key that proves what they sign.
+        CrdsData::IdentityKey(_) => true,
         // Unstaked nodes can still serve snapshots.
         CrdsData::SnapshotHashes(_) => true,
         // Disabled once Alpenglow is active.

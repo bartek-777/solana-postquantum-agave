@@ -19,6 +19,10 @@ rustdoc-args = ["--cfg=docsrs"]
 bench = false
 
 [features]
+# PoC: gossip's own unit tests, inherited from upstream, create nodes with
+# Ed25519 key pairs; with this they may also verify such signatures. Enabled
+# only by this crate's dev-dependency on itself, never by another crate.
+legacy-ed25519-for-tests = []
 frozen-abi = [
     "dep:solana-frozen-abi",
     "dep:solana-frozen-abi-macro",
@@ -44,6 +48,7 @@ dev-context-only-utils = [
 [dependencies]
 agave-logger = { workspace = true }
 agave-random = { workspace = true }
+agave-pq-auth = { workspace = true }
 agave-votor-messages = { workspace = true }
 arc-swap = { workspace = true }
 assert_matches = { workspace = true }
@@ -100,7 +105,7 @@ bs58 = { workspace = true }
 criterion = { workspace = true }
 num_cpus = { workspace = true }
 serial_test = { workspace = true }
-solana-gossip = { path = ".", features = ["agave-unstable-api", "dev-context-only-utils"] }
+solana-gossip = { path = ".", features = ["agave-unstable-api", "dev-context-only-utils", "legacy-ed25519-for-tests"] }
 solana-ledger = { workspace = true, features = ["dev-context-only-utils"] }
 solana-net-utils = { path = "../net-utils", features = ["agave-unstable-api", "dev-context-only-utils"] }
 solana-perf = { path = "../perf", features = ["agave-unstable-api", "dev-context-only-utils"] }

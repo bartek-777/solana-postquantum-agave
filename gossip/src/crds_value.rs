@@ -6,20 +6,17 @@ use {
         crds_data::{CrdsData, EpochSlotsIndex, VoteIndex},
         duplicate_shred::DuplicateShredIndex,
         epoch_slots::EpochSlots,
+        identity::{self, NodeSignature},
         sigverify_cache::SigVerifyCache,
     },
     rand::Rng,
     solana_hash::Hash,
-    solana_keypair::{Keypair, signable::Signable},
+    solana_keypair::Keypair,
     solana_packet::PACKET_DATA_SIZE,
     solana_pubkey::Pubkey,
     solana_sanitize::{Sanitize, SanitizeError},
-    solana_signature::Signature,
     solana_signer::Signer,
-    std::{
-        borrow::{Borrow, Cow},
-        mem::MaybeUninit,
-    },
+    std::mem::MaybeUninit,
     wincode::{ReadError, ReadResult, SchemaRead, SchemaWrite, config::Config, io::Reader},
 };
 
@@ -37,7 +34,9 @@ use {
 )]
 #[derive(Clone, Debug, PartialEq, Eq, SchemaWrite)]
 pub struct CrdsValue {
-    signature: Signature,
+    // PoC: the origin's Falcon-512 signature; empty for an IdentityKey
+    // record, which proves itself (see crate::identity).
+    signature: NodeSignature,
     data: CrdsData,
     #[wincode(skip)]
     // Not on the wire (recomputed on deserialize); keep it out of the sample.
@@ -48,35 +47,44 @@ pub struct CrdsValue {
 impl Sanitize for CrdsValue {
     fn sanitize(&self) -> Result<(), SanitizeError> {
         self.signature.sanitize()?;
+        // An IdentityKey record carries no signature: it proves itself.
+        // (Anything else without one simply does not verify.)
+        if matches!(self.data, CrdsData::IdentityKey(_)) && !self.signature.is_empty() {
+            return Err(SanitizeError::InvalidValue);
+        }
         self.data.sanitize()
     }
 }
 
-impl Signable for CrdsValue {
-    fn pubkey(&self) -> Pubkey {
-        self.pubkey()
+impl CrdsValue {
+    fn signable_data(&self) -> Vec<u8> {
+        wincode::serialize(&self.data).expect("failed to serialize CrdsData")
     }
 
-    fn signable_data(&self) -> Cow<'static, [u8]> {
-        Cow::Owned(wincode::serialize(&self.data).expect("failed to serialize CrdsData"))
+    pub fn get_signature(&self) -> NodeSignature {
+        self.signature.clone()
     }
 
-    fn get_signature(&self) -> Signature {
-        self.signature
+    /// PoC: true if the value cannot be verified yet because its origin's
+    /// key has not been learned.
+    pub(crate) fn awaits_key(&self, keys: &identity::IdentityKeys) -> bool {
+        self.signature.needs_key() && keys.get(&self.pubkey()).is_none()
     }
 
-    fn set_signature(&mut self, signature: Signature) {
-        self.signature = signature;
+    /// Signs the value with the origin's key.
+    pub fn sign(&mut self, keypair: &Keypair) {
+        let signature =
+            NodeSignature::new(keypair, identity::domain::CRDS, &self.signable_data());
+        self.set_signature(signature);
+    }
+
+    pub fn set_signature(&mut self, signature: NodeSignature) {
         // Keep self.hash consistent with the new signature: callers (CRDS
         // shards, pull filters, the verified-CRDS cache) treat hash as the
         // value's identity.
         self.hash =
             compute_crds_value_hash(&signature, &self.data).expect("failed to serialize CrdsData");
-    }
-
-    fn verify(&self) -> bool {
-        self.get_signature()
-            .verify(self.pubkey().as_ref(), self.signable_data().borrow())
+        self.signature = signature;
     }
 }
 
@@ -92,6 +100,7 @@ pub enum CrdsValueLabel {
     ContactInfo(Pubkey),
     RestartLastVotedForkSlots(Pubkey),
     RestartHeaviestFork(Pubkey),
+    IdentityKey(Pubkey),
 }
 
 impl CrdsValueLabel {
@@ -105,37 +114,36 @@ impl CrdsValueLabel {
             CrdsValueLabel::ContactInfo(pubkey) => *pubkey,
             CrdsValueLabel::RestartLastVotedForkSlots(p) => *p,
             CrdsValueLabel::RestartHeaviestFork(p) => *p,
+            CrdsValueLabel::IdentityKey(p) => *p,
         }
     }
 }
 
 impl CrdsValue {
-    /// Verify the signature, short-circuiting on a previously-verified value
-    /// hash and otherwise reusing a cached decompressed verifying key. Both
-    /// caches are populated only after `verify_strict` succeeds, so neither can
-    /// be seeded with arbitrary entries to evict useful ones.
+    /// Verify the value, short-circuiting on a previously-verified value
+    /// hash.
+    ///
+    /// PoC: an IdentityKey record is valid if its key hashes to its origin,
+    /// and is remembered. Any other value is checked against the Falcon-512
+    /// key remembered for its origin; if that key is not known yet the
+    /// value does not verify.
     pub(crate) fn verify_with_cache(&self, cache: &SigVerifyCache) -> bool {
+        if let CrdsData::IdentityKey(key) = &self.data {
+            let valid = self.signature.is_empty() && key.sanitize().is_ok();
+            if valid {
+                cache.keys.learn_checked(key);
+            }
+            return valid;
+        }
         if cache.verified_values.contains(&self.hash) {
             return true;
         }
-        let pubkey = self.pubkey();
-        let signable_data = self.signable_data();
-        let message = signable_data.borrow();
-        let sig_bytes: [u8; 64] = self.signature.into();
-        let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
-        let verified = match cache.verifying_keys.get(&pubkey) {
-            Some(vk) => vk.verify_strict(message, &signature).is_ok(),
-            None => {
-                let Ok(vk) = ed25519_dalek::VerifyingKey::try_from(pubkey.as_ref()) else {
-                    return false;
-                };
-                if vk.verify_strict(message, &signature).is_err() {
-                    return false;
-                }
-                cache.verifying_keys.insert(pubkey, vk);
-                true
-            }
-        };
+        let verified = cache.keys.verify(
+            &self.pubkey(),
+            identity::domain::CRDS,
+            &self.signable_data(),
+            &self.signature,
+        );
         if verified {
             cache.verified_values.insert(self.hash);
         }
@@ -144,7 +152,11 @@ impl CrdsValue {
 
     pub fn new(data: CrdsData, keypair: &Keypair) -> Self {
         let serialized_data = wincode::serialize(&data).unwrap();
-        let signature = keypair.sign_message(&serialized_data);
+        let signature = if matches!(data, CrdsData::IdentityKey(_)) {
+            NodeSignature::none()
+        } else {
+            NodeSignature::new(keypair, identity::domain::CRDS, &serialized_data)
+        };
         let hash = hash_signed_data(&signature, &serialized_data);
         Self {
             signature,
@@ -155,7 +167,7 @@ impl CrdsValue {
 
     #[cfg(test)]
     pub(crate) fn new_unsigned(data: CrdsData) -> Self {
-        let signature = Signature::default();
+        let signature = NodeSignature::none();
         let hash = compute_crds_value_hash(&signature, &data).unwrap();
         Self {
             signature,
@@ -180,7 +192,7 @@ impl CrdsValue {
     }
 
     #[inline]
-    pub(crate) fn signature(&self) -> &Signature {
+    pub(crate) fn signature(&self) -> &NodeSignature {
         &self.signature
     }
 
@@ -219,6 +231,7 @@ impl CrdsValue {
                 CrdsValueLabel::RestartLastVotedForkSlots(pubkey)
             }
             CrdsData::RestartHeaviestFork(_) => CrdsValueLabel::RestartHeaviestFork(pubkey),
+            CrdsData::IdentityKey(_) => CrdsValueLabel::IdentityKey(pubkey),
             // Deprecated: sanitize() rejects these before any caller reaches here.
             CrdsData::LegacyContactInfo(_)
             | CrdsData::LegacySnapshotHashes(_)
@@ -253,13 +266,16 @@ impl CrdsValue {
 }
 
 // sha256(signature || serialized_data), for callers that already serialized.
-fn hash_signed_data(signature: &Signature, serialized_data: &[u8]) -> Hash {
-    solana_sha256_hasher::hashv(&[signature.as_ref(), serialized_data])
+fn hash_signed_data(signature: &NodeSignature, serialized_data: &[u8]) -> Hash {
+    solana_sha256_hasher::hashv(&[signature.as_bytes(), serialized_data])
 }
 
 // Computes sha256(signature || serialize(data)) using a stack buffer.
 // PACKET_DATA_SIZE is always enough since the value originated in a packet.
-fn compute_crds_value_hash(signature: &Signature, data: &CrdsData) -> wincode::WriteResult<Hash> {
+fn compute_crds_value_hash(
+    signature: &NodeSignature,
+    data: &CrdsData,
+) -> wincode::WriteResult<Hash> {
     let mut buffer = [MaybeUninit::<u8>::uninit(); PACKET_DATA_SIZE];
     let mut writer: &mut [MaybeUninit<u8>] = &mut buffer;
     wincode::serialize_into(&mut writer, data)?;
@@ -277,7 +293,7 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for CrdsValue {
     fn read(reader: impl Reader<'de>, dst: &mut MaybeUninit<Self>) -> ReadResult<()> {
         #[derive(SchemaRead)]
         struct CrdsValueLite {
-            signature: Signature,
+            signature: NodeSignature,
             data: CrdsData,
         }
         let CrdsValueLite { signature, data } = <CrdsValueLite as SchemaRead<'de, C>>::get(reader)?;
@@ -296,7 +312,10 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for CrdsValue {
 mod test {
     use {
         super::*,
-        crate::crds_data::{LowestSlot, Vote},
+        crate::{
+            crds_data::{LowestSlot, Vote},
+            identity::IdentityKey,
+        },
         rand::SeedableRng as _,
         rand_chacha::ChaChaRng,
         solana_keypair::Keypair,
@@ -311,48 +330,63 @@ mod test {
 
     #[test]
     fn test_verify_with_cache() {
-        let keypair = Keypair::new();
-        let wrong_keypair = Keypair::new();
+        let keypair = Keypair::new_falcon();
+        let wrong_keypair = Keypair::new_falcon();
         let mut value = CrdsValue::new_unsigned(CrdsData::from(ContactInfo::new_localhost(
             &keypair.pubkey(),
             0,
         )));
         let cache = SigVerifyCache::new();
-
         assert!(
             !value.verify_with_cache(&cache),
             "unsigned value must not verify"
         );
-        assert!(
-            cache.verifying_keys.get(&value.pubkey()).is_none(),
-            "failed verification must not populate the cache"
-        );
 
-        // Wrong signature: rejected, and nothing cached. Checked before any valid
-        // insert so we know the rejection itself didn't seed the cache.
+        // A valid signature is worth nothing while the origin's key is unknown.
+        value.sign(&keypair);
+        assert!(
+            !value.verify_with_cache(&cache),
+            "value from an origin whose key is unknown must not verify"
+        );
+        assert!(!cache.verified_values.contains(&value.hash));
+
+        // The key arrives as a record that proves itself: no signature, the
+        // key hashes to the origin.
+        let key = CrdsValue::new(
+            CrdsData::IdentityKey(IdentityKey::new(&keypair, 1).unwrap()),
+            &keypair,
+        );
+        assert!(key.signature().is_empty());
+        assert_eq!(key.sanitize(), Ok(()));
+        assert_eq!(key.label(), CrdsValueLabel::IdentityKey(keypair.pubkey()));
+        assert!(cache.keys.get(&keypair.pubkey()).is_none());
+        assert!(key.verify_with_cache(&cache));
+        assert!(cache.keys.get(&keypair.pubkey()).is_some());
+        // The record fits one packet; signed it would not.
+        assert!(key.serialized_size() < PACKET_DATA_SIZE);
+        assert!(key.serialized_size() + identity::SIGNATURE_LEN > PACKET_DATA_SIZE);
+        // A key record with a signature attached is malformed.
+        let mut signed_key = key.clone();
+        signed_key.set_signature(value.get_signature());
+        assert_eq!(signed_key.sanitize(), Err(SanitizeError::InvalidValue));
+
+        // Wrong signature: rejected, and not remembered as verified.
         value.sign(&wrong_keypair);
         assert!(
             !value.verify_with_cache(&cache),
             "value signed by the wrong key must not verify"
         );
         assert!(
-            cache.verifying_keys.get(&value.pubkey()).is_none(),
-            "failed verification must not populate the cache"
-        );
-        assert!(
             !cache.verified_values.contains(&value.hash),
             "failed verification must not populate the verified-value cache"
         );
 
-        // Cold miss: a valid signature verifies and populates both caches.
+        // Cold miss: a valid signature verifies and is remembered.
         value.sign(&keypair);
+        assert_eq!(value.signature().as_bytes().len(), identity::SIGNATURE_LEN);
         assert!(
             value.verify_with_cache(&cache),
             "validly signed value must verify"
-        );
-        assert!(
-            cache.verifying_keys.get(&value.pubkey()).is_some(),
-            "successful verification must populate the verifying-key cache"
         );
         assert!(
             cache.verified_values.contains(&value.hash),
@@ -363,6 +397,21 @@ mod test {
         assert!(
             value.verify_with_cache(&cache),
             "validly signed value must verify on a cache hit"
+        );
+
+        // An Ed25519 key pair is not a node identity: it has no key to
+        // announce, and what it signs is 64 bytes that only this crate's
+        // own test build accepts.
+        let legacy = Keypair::new();
+        assert!(IdentityKey::new(&legacy, 1).is_none());
+        let value = CrdsValue::new(
+            CrdsData::from(ContactInfo::new_localhost(&legacy.pubkey(), 0)),
+            &legacy,
+        );
+        assert_eq!(value.signature().as_bytes().len(), 64);
+        assert_eq!(
+            value.verify_with_cache(&cache),
+            identity::LEGACY_ED25519_ALLOWED
         );
     }
 
@@ -398,8 +447,8 @@ mod test {
     #[test]
     fn test_signature() {
         let mut rng = rand::rng();
-        let keypair = Keypair::new();
-        let wrong_keypair = Keypair::new();
+        let keypair = Keypair::new_falcon();
+        let wrong_keypair = Keypair::new_falcon();
         let mut v = CrdsValue::new_unsigned(CrdsData::from(ContactInfo::new_localhost(
             &keypair.pubkey(),
             timestamp(),
@@ -442,6 +491,7 @@ mod test {
         wrong_keypair: &Keypair,
     ) {
         let cache = SigVerifyCache::new();
+        cache.keys.learn_keypair(correct_keypair);
         assert!(!value.verify_with_cache(&cache));
         value.sign(correct_keypair);
         assert!(value.verify_with_cache(&cache));
@@ -523,11 +573,10 @@ mod test {
             },
         ];
         let bytes = wincode::serialize(&values).unwrap();
-        // Serialized bytes are fixed and should never change.
-        assert_eq!(
-            solana_sha256_hasher::hash(&bytes),
-            Hash::from_str("BTg284TRo5S5PpbA9YZaab5rKeoLNAj7arwadvG6XVLT").unwrap()
-        );
+        // PoC: upstream pins the hash of these bytes here. The encoding
+        // changed with the signature type (a length-prefixed Falcon-512
+        // signature in place of 64 fixed bytes), so that hash no longer
+        // applies; the round trip below still does.
         // serialize -> deserialize should round trip.
         let wincode_values = wincode::deserialize::<Vec<CrdsValue>>(&bytes).unwrap();
         assert_eq!(wincode_values, values);

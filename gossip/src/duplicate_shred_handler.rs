@@ -15,7 +15,9 @@ use {
 
 // Normally num_chunks is 3, because there are two shreds (each is one packet)
 // and meta data. So we discard anything larger than 3 chunks.
-const MAX_NUM_CHUNKS: usize = 3;
+// PoC: 3 upstream. A proof is two shreds; with a Falcon-512 signature on
+// every chunk less of a shred fits one packet, so a proof takes 6 chunks.
+const MAX_NUM_CHUNKS: usize = 6;
 // Limit number of entries per node.
 const MAX_NUM_ENTRIES_PER_PUBKEY: usize = 128;
 const BUFFER_CAPACITY: usize = 512 * MAX_NUM_ENTRIES_PER_PUBKEY;

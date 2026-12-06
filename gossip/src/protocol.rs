@@ -6,23 +6,20 @@ use {
         crds_data::{CrdsData, MAX_WALLCLOCK},
         crds_gossip_pull::CrdsFilter,
         crds_value::CrdsValue,
+        identity::{self, IdentityKeys, NodeSignature, SIGNATURE_GROWTH},
         ping_pong::{self, Pong},
         sigverify_cache::SigVerifyCache,
     },
-    solana_keypair::signable::Signable,
     solana_perf::packet::PACKET_DATA_SIZE,
     solana_pubkey::Pubkey,
     solana_sanitize::{Sanitize, SanitizeError},
-    solana_signature::Signature,
-    std::{
-        borrow::{Borrow, Cow},
-        fmt::Debug,
-        result::Result,
-    },
+    std::{borrow::Cow, fmt::Debug, result::Result},
     wincode::{SchemaRead, SchemaWrite},
 };
 
-pub(crate) const MAX_CRDS_OBJECT_SIZE: usize = 928;
+// PoC: every limit below that leaves room for a signature is smaller than
+// upstream by the growth of the signature (64 bytes -> 8 + 666).
+pub(crate) const MAX_CRDS_OBJECT_SIZE: usize = 928 - SIGNATURE_GROWTH;
 /// Max size of serialized crds-values in a Protocol::PushMessage packet. This
 /// is equal to PACKET_DATA_SIZE minus serialized size of an empty push
 /// message: Protocol::PushMessage(Pubkey::default(), Vec::default())
@@ -31,20 +28,21 @@ pub(crate) const PUSH_MESSAGE_MAX_PAYLOAD_SIZE: usize = PACKET_DATA_SIZE - 44;
 /// is equal to PACKET_DATA_SIZE minus serialized size of an empty pull
 /// message: Protocol::PullResponse(Pubkey::default(), Vec::default())
 pub(crate) const PULL_RESPONSE_MAX_PAYLOAD_SIZE: usize = PUSH_MESSAGE_MAX_PAYLOAD_SIZE;
-pub(crate) const DUPLICATE_SHRED_MAX_PAYLOAD_SIZE: usize = PACKET_DATA_SIZE - 115;
+pub(crate) const DUPLICATE_SHRED_MAX_PAYLOAD_SIZE: usize =
+    PACKET_DATA_SIZE - 115 - SIGNATURE_GROWTH;
 /// Maximum number of incremental hashes in SnapshotHashes a node publishes
 /// such that the serialized size of the push/pull message stays below
 /// PACKET_DATA_SIZE.
-pub(crate) const MAX_INCREMENTAL_SNAPSHOT_HASHES: usize = 25;
+pub(crate) const MAX_INCREMENTAL_SNAPSHOT_HASHES: usize = 9;
 /// Maximum number of origin nodes that a PruneData may contain, such that the
 /// serialized size of the PruneMessage stays below PACKET_DATA_SIZE.
-pub(crate) const MAX_PRUNE_DATA_NODES: usize = 32;
+pub(crate) const MAX_PRUNE_DATA_NODES: usize = 13;
 /// Prune data prefix for PruneMessage
 const PRUNE_DATA_PREFIX: &[u8] = b"\xffSOLANA_PRUNE_DATA";
 /// Number of bytes in the randomly generated token sent with ping messages.
 const GOSSIP_PING_TOKEN_SIZE: usize = 32;
 /// Minimum serialized size of a Protocol::PullResponse packet.
-pub(crate) const PULL_RESPONSE_MIN_SERIALIZED_SIZE: usize = 161;
+pub(crate) const PULL_RESPONSE_MIN_SERIALIZED_SIZE: usize = 161 + SIGNATURE_GROWTH;
 const MIN_CRDS_VALUE_SERIALIZED_SIZE: usize =
     PULL_RESPONSE_MIN_SERIALIZED_SIZE - (PACKET_DATA_SIZE - PULL_RESPONSE_MAX_PAYLOAD_SIZE);
 const MAX_CRDS_VALUES_PER_PACKET: usize =
@@ -80,8 +78,17 @@ pub(crate) enum Protocol {
     PruneMessage(Pubkey, PruneData),
     PingMessage(Ping),
     PongMessage(Pong),
+    // PoC: "send me the identity keys of these nodes", from the node named
+    // first. Sent to the peer that delivered something signed by a node
+    // whose key the sender has not learned; answered with IdentityKey
+    // records. Carries no signature: it claims nothing, and it is answered
+    // only to an address that has passed the ping check.
+    KeyRequest(Pubkey, Vec<Pubkey>),
     // Update count_packets_received if new variants are added here.
 }
+
+/// Most nodes one key request may name.
+pub(crate) const MAX_KEY_REQUEST_NODES: usize = 16;
 
 #[cfg_attr(
     feature = "frozen-abi",
@@ -129,8 +136,8 @@ pub(crate) struct PruneData {
     pub(crate) pubkey: Pubkey,
     /// Pubkeys of nodes that should be pruned
     pub(crate) prunes: Vec<Pubkey>,
-    /// Signature of this Prune Message
-    pub(crate) signature: Signature,
+    /// Signature of this Prune Message (PoC: Falcon-512)
+    pub(crate) signature: NodeSignature,
     /// The Pubkey of the intended node/destination for this message
     pub(crate) destination: Pubkey,
     /// Wallclock of the node that generated this message
@@ -154,9 +161,72 @@ impl Protocol {
             Self::PullRequest(_, caller) => caller.verify_with_cache(cache),
             Self::PullResponse(_, data) => data.iter().all(|value| value.verify_with_cache(cache)),
             Self::PushMessage(_, data) => data.iter().all(|value| value.verify_with_cache(cache)),
-            Self::PruneMessage(_, data) => data.verify(),
-            Self::PingMessage(ping) => ping.verify(),
-            Self::PongMessage(pong) => pong.verify(),
+            Self::PruneMessage(_, data) => data.verify(&cache.keys),
+            Self::PingMessage(ping) => ping.verify(&cache.keys),
+            Self::PongMessage(pong) => pong.verify(&cache.keys),
+            Self::KeyRequest(..) => true,
+        }
+    }
+
+    /// PoC: the nodes that signed something in this message and whose keys
+    /// are not known.
+    pub(crate) fn unknown_signers(&self, keys: &IdentityKeys) -> Vec<Pubkey> {
+        let unknown = |node: Pubkey| keys.get(&node).is_none().then_some(node);
+        match self {
+            Self::PullRequest(_, caller) => unknown(caller.pubkey()).into_iter().collect(),
+            Self::PullResponse(_, data) | Self::PushMessage(_, data) => data
+                .iter()
+                .filter(|value| value.awaits_key(keys))
+                .map(|value| value.pubkey())
+                .collect(),
+            Self::PruneMessage(_, data) => unknown(data.pubkey).into_iter().collect(),
+            Self::PingMessage(ping) => unknown(ping.pubkey()).into_iter().collect(),
+            Self::PongMessage(pong) => unknown(pong.pubkey()).into_iter().collect(),
+            Self::KeyRequest(..) => Vec::new(),
+        }
+    }
+
+    /// PoC: like `verify`, but a message with several values keeps the
+    /// ones that verify. A value does not verify while its origin's key is
+    /// unknown, and that must not cost the values next to it.
+    #[must_use]
+    pub(crate) fn verify_and_filter(&mut self, cache: &SigVerifyCache) -> bool {
+        match self {
+            Self::PullResponse(_, data) | Self::PushMessage(_, data) => {
+                data.retain(|value| value.verify_with_cache(cache));
+                !data.is_empty()
+            }
+            _ => self.verify(cache),
+        }
+    }
+
+    /// PoC: true if something in this message is signed by a node whose
+    /// key has not been learned yet, so that it cannot be verified now.
+    pub(crate) fn awaits_key(&self, keys: &IdentityKeys) -> bool {
+        match self {
+            Self::PullRequest(_, caller) => caller.awaits_key(keys),
+            Self::PullResponse(_, data) | Self::PushMessage(_, data) => {
+                data.iter().any(|value| value.awaits_key(keys))
+            }
+            Self::PruneMessage(_, data) => {
+                data.signature.needs_key() && keys.get(&data.pubkey).is_none()
+            }
+            Self::PingMessage(ping) => ping.awaits_key(keys),
+            Self::PongMessage(pong) => pong.awaits_key(keys),
+            Self::KeyRequest(..) => false,
+        }
+    }
+
+    /// PoC: remembers the node keys this message announces, so that what
+    /// arrived together with them can be verified. An announced key proves
+    /// itself (its hash is the node's identity); `sanitize` has checked it.
+    pub(crate) fn learn_identity_keys(&self, keys: &IdentityKeys) {
+        if let Self::PullResponse(_, data) | Self::PushMessage(_, data) = self {
+            for value in data {
+                if let CrdsData::IdentityKey(key) = value.data() {
+                    keys.learn_checked(key);
+                }
+            }
         }
     }
 }
@@ -198,14 +268,24 @@ impl PruneData {
         Cow::Owned(wincode::serialize(&data).expect("should serialize PruneDataWithPrefix"))
     }
 
-    fn verify_data(&self, use_prefix: bool) -> bool {
-        let data = if !use_prefix {
-            self.signable_data_without_prefix()
-        } else {
-            self.signable_data_with_prefix()
-        };
-        self.get_signature()
-            .verify(self.pubkey().as_ref(), data.borrow())
+    /// Signs with the prefixed form. (Upstream still signs the form
+    /// without a prefix for old nodes; this fork has none.)
+    pub(crate) fn sign(&mut self, keypair: &solana_keypair::Keypair) {
+        self.signature = NodeSignature::new(
+            keypair,
+            identity::domain::PRUNE,
+            &self.signable_data_with_prefix(),
+        );
+    }
+
+    /// True if the sender's key is known and its signature is valid.
+    pub(crate) fn verify(&self, keys: &IdentityKeys) -> bool {
+        keys.verify(
+            &self.pubkey,
+            identity::domain::PRUNE,
+            &self.signable_data_with_prefix(),
+            &self.signature,
+        )
     }
 }
 
@@ -240,6 +320,13 @@ impl Sanitize for Protocol {
             }
             Protocol::PingMessage(ping) => ping.sanitize(),
             Protocol::PongMessage(pong) => pong.sanitize(),
+            Protocol::KeyRequest(_, nodes) => {
+                if nodes.is_empty() || nodes.len() > MAX_KEY_REQUEST_NODES {
+                    Err(SanitizeError::ValueOutOfBounds)
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 }
@@ -250,31 +337,6 @@ impl Sanitize for PruneData {
             return Err(SanitizeError::ValueOutOfBounds);
         }
         Ok(())
-    }
-}
-
-impl Signable for PruneData {
-    fn pubkey(&self) -> Pubkey {
-        self.pubkey
-    }
-
-    fn signable_data(&self) -> Cow<'static, [u8]> {
-        // Continue to return signable data without a prefix until cluster has upgraded
-        self.signable_data_without_prefix()
-    }
-
-    fn get_signature(&self) -> Signature {
-        self.signature
-    }
-
-    fn set_signature(&mut self, signature: Signature) {
-        self.signature = signature
-    }
-
-    // override Signable::verify default
-    fn verify(&self) -> bool {
-        // Try to verify PruneData with both prefixed and non-prefixed data
-        self.verify_data(false) || self.verify_data(true)
     }
 }
 
@@ -396,7 +458,7 @@ pub(crate) mod tests {
         let mut prune_data = PruneData {
             pubkey: self_keypair.pubkey(),
             prunes,
-            signature: Signature::default(),
+            signature: NodeSignature::none(),
             destination: Pubkey::new_unique(),
             wallclock,
         };
@@ -447,15 +509,15 @@ pub(crate) mod tests {
     #[test]
     fn test_max_prune_data_pubkeys() {
         let mut rng = rand::rng();
-        for _ in 0..64 {
-            let self_keypair = Keypair::new();
+        for _ in 0..8 {
+            let self_keypair = Keypair::new_falcon();
             let prune_data =
                 new_rand_prune_data(&mut rng, &self_keypair, Some(MAX_PRUNE_DATA_NODES));
             let prune_message = Protocol::PruneMessage(self_keypair.pubkey(), prune_data);
             assert!(fits_in_packet(&prune_message));
         }
         // Assert that MAX_PRUNE_DATA_NODES is highest possible.
-        let self_keypair = Keypair::new();
+        let self_keypair = Keypair::new_falcon();
         let prune_data =
             new_rand_prune_data(&mut rng, &self_keypair, Some(MAX_PRUNE_DATA_NODES + 1));
         let prune_message = Protocol::PruneMessage(self_keypair.pubkey(), prune_data);
@@ -525,8 +587,10 @@ pub(crate) mod tests {
     #[test]
     fn test_pull_response_min_serialized_size() {
         let mut rng = rand::rng();
+        // A node identity of this fork; an Ed25519 pair signs 64 bytes.
+        let keypair = Keypair::new_falcon();
         for _ in 0..100 {
-            let crds_values = vec![CrdsValue::new_rand(&mut rng, None)];
+            let crds_values = vec![CrdsValue::new_rand(&mut rng, Some(&keypair))];
             let pull_response = Protocol::PullResponse(Pubkey::new_unique(), crds_values);
             let size = pull_response.serialized_size();
             assert!(
@@ -597,10 +661,12 @@ pub(crate) mod tests {
                 &mut rng, None,
             )),
             CrdsData::RestartHeaviestFork(RestartHeaviestFork::new_rand(&mut rng, None)),
+            CrdsData::IdentityKey(crate::identity::IdentityKey::new_rand(timestamp())),
         ];
 
+        let keypair = Keypair::new_falcon();
         for data in variants {
-            let value = CrdsValue::new_unsigned(data);
+            let value = CrdsValue::new(data, &keypair);
             let bytes = wincode::serialize(&value).unwrap();
             // Deprecated variants fail to deserialize; only assert the bound
             // for variants that can appear in a successfully-parsed Protocol.
@@ -742,7 +808,7 @@ pub(crate) mod tests {
         let mut prune_data = PruneData {
             pubkey: keypair.pubkey(),
             prunes: vec![],
-            signature: Signature::default(),
+            signature: NodeSignature::none(),
             destination: Pubkey::new_unique(),
             wallclock: timestamp(),
         };
@@ -782,30 +848,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_prune_data_sign_and_verify_without_prefix() {
+    fn test_prune_data_sign_and_verify() {
         let mut rng = rand::rng();
-        let keypair = Keypair::new();
+        let keypair = Keypair::new_falcon();
+        let keys = IdentityKeys::default();
         let mut prune_data = new_rand_prune_data(&mut rng, &keypair, Some(3));
-
         prune_data.sign(&keypair);
-
-        let is_valid = prune_data.verify();
-        assert!(is_valid, "Signature should be valid without prefix");
-    }
-
-    #[test]
-    fn test_prune_data_sign_and_verify_with_prefix() {
-        let mut rng = rand::rng();
-        let keypair = Keypair::new();
-        let mut prune_data = new_rand_prune_data(&mut rng, &keypair, Some(3));
-
-        // Manually set the signature with prefixed data
-        let prefixed_data = prune_data.signable_data_with_prefix();
-        let signature_with_prefix = keypair.sign_message(prefixed_data.borrow());
-        prune_data.set_signature(signature_with_prefix);
-
-        let is_valid = prune_data.verify();
-        assert!(is_valid, "Signature should be valid with prefix");
+        // The sender's key has to be known.
+        assert!(!prune_data.verify(&keys));
+        keys.learn_keypair(&keypair);
+        assert!(prune_data.verify(&keys));
+        // Any change to what was signed is noticed.
+        prune_data.prunes.pop();
+        assert!(!prune_data.verify(&keys));
     }
 
     // The signable bytes of PruneData are a field subset (plus, in one case, a
@@ -818,7 +873,7 @@ pub(crate) mod tests {
             pubkey: Pubkey::from([1u8; 32]),
             prunes: vec![Pubkey::from([2u8; 32]), Pubkey::from([3u8; 32])],
             // Not part of the signable data.
-            signature: Signature::from([4u8; 64]),
+            signature: NodeSignature::none(),
             destination: Pubkey::from([5u8; 32]),
             wallclock: 0x0102_0304_0506_0708,
         };
@@ -842,40 +897,6 @@ pub(crate) mod tests {
         assert_eq!(
             prune_data.signable_data_with_prefix().as_ref(),
             expected_with_prefix.as_slice()
-        );
-    }
-
-    #[test]
-    fn test_prune_data_verify_with_and_without_prefix() {
-        let mut rng = rand::rng();
-        let keypair = Keypair::new();
-        let mut prune_data = new_rand_prune_data(&mut rng, &keypair, Some(3));
-
-        // Sign with non-prefixed data
-        prune_data.sign(&keypair);
-        let is_valid_non_prefixed = prune_data.verify();
-        assert!(
-            is_valid_non_prefixed,
-            "Signature should be valid without prefix"
-        );
-
-        // Save the original non-prefixed, serialized data for last check
-        let non_prefixed_data = prune_data.signable_data_without_prefix().into_owned();
-
-        // Manually set the signature with prefixed, serialized data
-        let prefixed_data = prune_data.signable_data_with_prefix();
-        let signature_with_prefix = keypair.sign_message(prefixed_data.borrow());
-        prune_data.set_signature(signature_with_prefix);
-
-        let is_valid_prefixed = prune_data.verify();
-        assert!(is_valid_prefixed, "Signature should be valid with prefix");
-
-        // Ensure prefixed and non-prefixed serialized data are different
-        let prefixed_data = prune_data.signable_data_with_prefix();
-        assert_ne!(
-            prefixed_data.as_ref(),
-            non_prefixed_data.as_slice(),
-            "Prefixed and non-prefixed serialized data should be different"
         );
     }
 }

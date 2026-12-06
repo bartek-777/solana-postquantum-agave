@@ -4,7 +4,7 @@ use {
     solana_clock::Slot,
     solana_measure::measure::Measure,
     solana_pubkey::Pubkey,
-    solana_signature::Signature,
+    crate::identity::NodeSignature,
     std::{
         cmp::Reverse,
         collections::HashMap,
@@ -181,6 +181,8 @@ impl GossipStats {
             Protocol::PruneMessage(..) => &self.packets_sent_prune_messages_count,
             Protocol::PingMessage(_) => &self.packets_sent_ping_messages_count,
             Protocol::PongMessage(_) => &self.packets_sent_pong_messages_count,
+            // PoC: counted with pull requests, which they are a kind of.
+            Protocol::KeyRequest(..) => &self.packets_sent_pull_requests_count,
         }
         .add_relaxed(1);
     }
@@ -201,6 +203,7 @@ impl GossipStats {
             Protocol::PruneMessage(..) => &self.packets_received_prune_messages_count,
             Protocol::PingMessage(_) => &self.packets_received_ping_messages_count,
             Protocol::PongMessage(_) => &self.packets_received_pong_messages_count,
+            Protocol::KeyRequest(..) => &self.packets_received_pull_requests_count,
         }
         .add_relaxed(1);
         Some(protocol)
@@ -710,8 +713,11 @@ where
 
 /// check if first leading_zeros bits of signature are 0
 #[inline]
-pub(crate) fn should_report_message_signature(signature: &Signature, leading_zeros: u32) -> bool {
-    let Some(Ok(bytes)) = signature.as_ref().get(..8).map(<[u8; 8]>::try_from) else {
+pub(crate) fn should_report_message_signature(
+    signature: &NodeSignature,
+    leading_zeros: u32,
+) -> bool {
+    let Some(bytes) = signature.sample_bytes() else {
         return false;
     };
     u64::from_le_bytes(bytes).trailing_zeros() >= leading_zeros
@@ -732,7 +738,7 @@ pub(crate) fn log_gossip_crds_sample_egress(value: &CrdsValue, peer: &Pubkey) {
         ),
         (
             "signature",
-            last_four_chars(&value.signature().to_string()),
+            last_four_chars(&value.hash().to_string()),
             Option<String>
         ),
         (

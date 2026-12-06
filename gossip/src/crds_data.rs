@@ -5,6 +5,7 @@ use {
         contact_info::ContactInfo,
         duplicate_shred::{DuplicateShred, DuplicateShredIndex, MAX_DUPLICATE_SHREDS},
         epoch_slots::EpochSlots,
+        identity::IdentityKey,
         restart_crds_values::{RestartHeaviestFork, RestartLastVotedForkSlots},
     },
     rand::Rng,
@@ -108,6 +109,9 @@ pub enum CrdsData {
     ContactInfo(ContactInfo),
     RestartLastVotedForkSlots(RestartLastVotedForkSlots), // Deprecated
     RestartHeaviestFork(RestartHeaviestFork),             // Deprecated
+    // PoC: the Falcon-512 public key behind a node's identity. Carries no
+    // signature; see crate::identity.
+    IdentityKey(IdentityKey),
 }
 
 impl Sanitize for CrdsData {
@@ -142,6 +146,7 @@ impl Sanitize for CrdsData {
             CrdsData::ContactInfo(node) => node.sanitize(),
             CrdsData::RestartLastVotedForkSlots(slots) => slots.sanitize(),
             CrdsData::RestartHeaviestFork(fork) => fork.sanitize(),
+            CrdsData::IdentityKey(key) => key.sanitize(),
             // Deprecated
             CrdsData::AccountsHashes(_)
             | CrdsData::LegacySnapshotHashes(_)
@@ -192,6 +197,7 @@ impl CrdsData {
             CrdsData::ContactInfo(node) => node.wallclock(),
             CrdsData::RestartLastVotedForkSlots(slots) => slots.wallclock,
             CrdsData::RestartHeaviestFork(fork) => fork.wallclock,
+            CrdsData::IdentityKey(key) => key.wallclock,
             // Deprecated: sanitize() rejects these before any caller reaches here.
             CrdsData::AccountsHashes(_)
             | CrdsData::LegacySnapshotHashes(_)
@@ -212,6 +218,7 @@ impl CrdsData {
             CrdsData::ContactInfo(node) => *node.pubkey(),
             CrdsData::RestartLastVotedForkSlots(slots) => slots.from,
             CrdsData::RestartHeaviestFork(fork) => fork.from,
+            CrdsData::IdentityKey(key) => key.from,
             // Deprecated: sanitize() rejects these before any caller reaches here.
             CrdsData::AccountsHashes(_)
             | CrdsData::LegacySnapshotHashes(_)
@@ -241,6 +248,7 @@ impl CrdsData {
             Self::ContactInfo(_) => false,
             Self::RestartLastVotedForkSlots(_) => true,
             Self::RestartHeaviestFork(_) => true,
+            Self::IdentityKey(_) => false,
         }
     }
 }

@@ -1,16 +1,17 @@
 use {
-    crate::cluster_info_metrics::should_report_message_signature,
+    crate::{
+        cluster_info_metrics::should_report_message_signature,
+        identity::{self, IdentityKeys, NodeSignature},
+    },
     indexmap::IndexMap,
     lazy_lru::LruCache,
     rand::{CryptoRng, Rng},
     solana_hash::Hash,
-    solana_keypair::{Keypair, signable::Signable},
+    solana_keypair::Keypair,
     solana_pubkey::Pubkey,
     solana_sanitize::{Sanitize, SanitizeError},
-    solana_signature::Signature,
     solana_signer::Signer,
     std::{
-        borrow::Cow,
         net::{IpAddr, SocketAddr},
         ops::Range,
         time::{Duration, Instant},
@@ -29,7 +30,8 @@ const PONG_SIGNATURE_SAMPLE_LEADING_ZEROS: u32 = 5;
 pub struct Ping<const N: usize> {
     from: Pubkey,
     token: [u8; N],
-    signature: Signature,
+    // PoC: Falcon-512, checked against the key learned for `from`.
+    signature: NodeSignature,
 }
 
 #[cfg_attr(
@@ -42,12 +44,11 @@ pub struct Ping<const N: usize> {
     )
 )]
 #[derive(Debug, PartialEq, SchemaRead, SchemaWrite)]
-// repr(C) makes this struct zero-copy eligible in wincode.
-#[repr(C)]
 pub struct Pong {
     from: Pubkey,
     hash: Hash, // Hash of received ping token.
-    signature: Signature,
+    // PoC: Falcon-512, checked against the key learned for `from`.
+    signature: NodeSignature,
 }
 
 /// Maintains records of remote nodes which have returned a valid response to a
@@ -78,7 +79,7 @@ const MAX_PING_PROBES: usize = 8;
 
 impl<const N: usize> Ping<N> {
     pub fn new(token: [u8; N], keypair: &Keypair) -> Self {
-        let signature = keypair.sign_message(&token);
+        let signature = NodeSignature::new(keypair, identity::domain::PING, &token);
         Ping {
             from: keypair.pubkey(),
             token,
@@ -96,24 +97,19 @@ impl<const N: usize> Sanitize for Ping<N> {
     }
 }
 
-impl<const N: usize> Signable for Ping<N> {
+impl<const N: usize> Ping<N> {
     #[inline]
-    fn pubkey(&self) -> Pubkey {
+    pub fn pubkey(&self) -> Pubkey {
         self.from
     }
 
-    #[inline]
-    fn signable_data(&self) -> Cow<'_, [u8]> {
-        Cow::Borrowed(&self.token)
+    /// True if the sender's key is known and its signature is valid.
+    pub fn verify(&self, keys: &IdentityKeys) -> bool {
+        keys.verify(&self.from, identity::domain::PING, &self.token, &self.signature)
     }
 
-    #[inline]
-    fn get_signature(&self) -> Signature {
-        self.signature
-    }
-
-    fn set_signature(&mut self, signature: Signature) {
-        self.signature = signature;
+    pub(crate) fn awaits_key(&self, keys: &IdentityKeys) -> bool {
+        self.signature.needs_key() && keys.get(&self.from).is_none()
     }
 }
 
@@ -123,7 +119,7 @@ impl Pong {
         Pong {
             from: keypair.pubkey(),
             hash,
-            signature: keypair.sign_message(hash.as_ref()),
+            signature: NodeSignature::new(keypair, identity::domain::PONG, hash.as_ref()),
         }
     }
 
@@ -131,8 +127,26 @@ impl Pong {
         &self.from
     }
 
-    pub(crate) fn signature(&self) -> &Signature {
+    pub(crate) fn signature(&self) -> &NodeSignature {
         &self.signature
+    }
+
+    pub fn pubkey(&self) -> Pubkey {
+        self.from
+    }
+
+    pub(crate) fn awaits_key(&self, keys: &IdentityKeys) -> bool {
+        self.signature.needs_key() && keys.get(&self.from).is_none()
+    }
+
+    /// True if the sender's key is known and its signature is valid.
+    pub fn verify(&self, keys: &IdentityKeys) -> bool {
+        keys.verify(
+            &self.from,
+            identity::domain::PONG,
+            self.hash.as_ref(),
+            &self.signature,
+        )
     }
 }
 
@@ -141,24 +155,6 @@ impl Sanitize for Pong {
         self.from.sanitize()?;
         self.hash.sanitize()?;
         self.signature.sanitize()
-    }
-}
-
-impl Signable for Pong {
-    fn pubkey(&self) -> Pubkey {
-        self.from
-    }
-
-    fn signable_data(&self) -> Cow<'static, [u8]> {
-        Cow::Owned(self.hash.as_ref().into())
-    }
-
-    fn get_signature(&self) -> Signature {
-        self.signature
-    }
-
-    fn set_signature(&mut self, signature: Signature) {
-        self.signature = signature;
     }
 }
 
@@ -345,14 +341,27 @@ mod tests {
     #[test]
     fn test_ping_pong() {
         let mut rng = rand::rng();
-        let keypair = Keypair::new();
+        let keypair = Keypair::new_falcon();
+        let keys = IdentityKeys::default();
         let ping = Ping::<32>::new(rng.random(), &keypair);
-        assert!(ping.verify());
+        // Nothing verifies until the sender's key is known.
+        assert!(!ping.verify(&keys));
+        keys.learn_keypair(&keypair);
+        assert!(ping.verify(&keys));
         assert!(ping.sanitize().is_ok());
 
         let pong = Pong::new(&ping, &keypair);
-        assert!(pong.verify());
+        assert!(pong.verify(&keys));
         assert!(pong.sanitize().is_ok());
+        // A pong answering as somebody else does not verify.
+        let other = Keypair::new_falcon();
+        keys.learn_keypair(&other);
+        let mut forged = Pong::new(&ping, &keypair);
+        forged.from = other.pubkey();
+        assert!(!forged.verify(&keys));
+        // One packet holds a ping or a pong.
+        assert!(wincode::serialized_size(&ping).unwrap() < 800);
+        assert!(wincode::serialized_size(&pong).unwrap() < 800);
         assert_eq!(
             solana_sha256_hasher::hashv(&[PING_PONG_HASH_PREFIX, &ping.token]),
             pong.hash

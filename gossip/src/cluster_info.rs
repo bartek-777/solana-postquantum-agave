@@ -49,7 +49,7 @@ use {
     rayon::{ThreadPool, ThreadPoolBuilder, prelude::*},
     solana_clock::{DEFAULT_SLOTS_PER_EPOCH, Slot},
     solana_hash::Hash,
-    solana_keypair::{Keypair, signable::Signable},
+    solana_keypair::Keypair,
     solana_ledger::shred::Shred,
     solana_net_utils::{
         PortRange, SocketAddrSpace, VALIDATOR_PORT_RANGE, bind_in_range,
@@ -64,7 +64,6 @@ use {
     solana_pubkey::Pubkey,
     solana_rayon_threadlimit::get_thread_count,
     solana_sanitize::Sanitize,
-    solana_signature::Signature,
     solana_signer::Signer,
     solana_streamer::{
         packet,
@@ -75,7 +74,7 @@ use {
     solana_vote::vote_parser,
     std::{
         borrow::Borrow,
-        collections::{HashMap, HashSet},
+        collections::{HashMap, HashSet, VecDeque},
         fmt::Debug,
         fs::{self, File},
         io::{BufReader, BufWriter, Write},
@@ -98,6 +97,17 @@ use {
 
 /// milliseconds we sleep for between gossip rounds
 pub const GOSSIP_SLEEP_MILLIS: u64 = 100;
+/// PoC: how long a node waits before it sends its identity key to the same
+/// address again (see `ClusterInfo::introduce_myself`).
+const INTRODUCTION_INTERVAL: Duration = Duration::from_secs(30);
+const INTRODUCED_CACHE_CAPACITY: usize = 16_384;
+/// PoC: how long, and how many, received messages wait for the key of a
+/// node that signed something in them (see `run_socket_consume`).
+const AWAITING_KEY_HOLD: Duration = Duration::from_secs(3);
+const AWAITING_KEY_CAPACITY: usize = 4096;
+/// PoC: how long before the same key is asked for again from the same
+/// address (see `Protocol::KeyRequest`).
+const KEY_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 /// Interval between pull requests (in gossip rounds)
 const PULL_REQUEST_PERIOD: usize = 5;
 
@@ -206,6 +216,18 @@ pub struct ClusterInfo {
     socket_addr_space: SocketAddrSpace,
     bind_ip_addrs: Arc<BindIpAddrs>,
     sigverify_cache: SigVerifyCache,
+    /// PoC: the record announcing the Falcon-512 key behind this node's
+    /// identity; None if the node runs with a key pair of another kind.
+    my_identity_key: RwLock<Option<CrdsValue>>,
+    /// PoC: when this node last sent that record to an address.
+    introduced: Mutex<lazy_lru::LruCache<SocketAddr, Instant>>,
+    /// PoC: received messages signed by a node whose key is not known yet.
+    awaiting_key: Mutex<VecDeque<(Instant, SocketAddr, Protocol)>>,
+    /// PoC: keys to ask for, by the address that delivered something signed
+    /// with them; sent with the next gossip round.
+    key_requests: Mutex<HashMap<SocketAddr, HashSet<Pubkey>>>,
+    /// PoC: when a key was last asked for from an address.
+    key_requested: Mutex<lazy_lru::LruCache<(SocketAddr, Pubkey), Instant>>,
     /// Alpenglow migration status
     migration_status: OnceLock<Arc<MigrationStatus>>,
 }
@@ -246,10 +268,103 @@ impl ClusterInfo {
             socket_addr_space,
             bind_ip_addrs: Arc::new(BindIpAddrs::default()),
             sigverify_cache: SigVerifyCache::new(),
+            my_identity_key: RwLock::default(),
+            introduced: Mutex::new(lazy_lru::LruCache::new(INTRODUCED_CACHE_CAPACITY)),
+            awaiting_key: Mutex::default(),
+            key_requests: Mutex::default(),
+            key_requested: Mutex::new(lazy_lru::LruCache::new(INTRODUCED_CACHE_CAPACITY)),
             migration_status: OnceLock::new(),
         };
+        me.announce_my_identity_key();
         me.refresh_my_gossip_contact_info();
         me
+    }
+
+    /// PoC: the Falcon-512 public keys this node has learned for node
+    /// identities, from gossip. Other services use it to check what nodes
+    /// sign outside gossip (repair requests, pongs).
+    pub fn identity_keys(&self) -> Arc<crate::identity::IdentityKeys> {
+        self.sigverify_cache.keys.clone()
+    }
+
+    /// PoC: puts the record with this node's identity key in its own table,
+    /// from where it spreads like any other record.
+    fn announce_my_identity_key(&self) {
+        let keypair = self.keypair();
+        self.sigverify_cache.keys.learn_keypair(&keypair);
+        let record = crate::identity::IdentityKey::new(&keypair, timestamp())
+            .map(|key| CrdsValue::new(CrdsData::IdentityKey(key), &keypair));
+        if let Some(record) = &record
+            && let Err(err) = {
+                let mut gossip_crds = self.gossip.crds.write().unwrap();
+                gossip_crds.insert(record.clone(), timestamp(), GossipRoute::LocalMessage)
+            }
+        {
+            error!("announce_my_identity_key failed: {err:?}");
+        }
+        *self.my_identity_key.write().unwrap() = record;
+        // Whoever heard from the previous identity has not heard this key.
+        *self.introduced.lock().unwrap() = lazy_lru::LruCache::new(INTRODUCED_CACHE_CAPACITY);
+    }
+
+    /// PoC: makes sure the destinations of `packet_batch` can check what
+    /// this node signs. A ping, pong, prune message or pull request is
+    /// signed by this node, and the receiver may never have seen its key
+    /// (a node that just joined knows nobody, and nobody knows it). So for
+    /// every destination that has not been sent the key lately, a packet
+    /// with the key record goes out in front of the others.
+    fn introduce_myself(&self, packet_batch: &mut RecycledPacketBatch) {
+        let Some(record) = self.my_identity_key.read().unwrap().clone() else {
+            return;
+        };
+        let now = Instant::now();
+        let addrs: Vec<SocketAddr> = {
+            let mut introduced = self.introduced.lock().unwrap();
+            let mut seen = HashSet::new();
+            packet_batch
+                .iter()
+                .map(|packet| packet.meta().socket_addr())
+                .filter(|addr| seen.insert(*addr))
+                .filter(|addr| {
+                    let recent = introduced
+                        .get(addr)
+                        .is_some_and(|at| now.duration_since(*at) < INTRODUCTION_INTERVAL);
+                    if !recent {
+                        introduced.put(*addr, now);
+                    }
+                    !recent
+                })
+                .collect()
+        };
+        let message = Protocol::PushMessage(self.id(), vec![record]);
+        let before = packet_batch.len();
+        for addr in addrs {
+            if let Some(packet) = make_gossip_packet(addr, &message, &self.stats) {
+                packet_batch.push(packet);
+            }
+        }
+        let added = packet_batch.len() - before;
+        packet_batch.rotate_right(added);
+        crate::identity::INTRODUCTIONS_SENT.fetch_add(added as u64, Ordering::Relaxed);
+    }
+
+    // PoC: `send_gossip_packets` with this node's introduction where needed.
+    fn send_signed_gossip_packets<S: Borrow<SocketAddr>>(
+        &self,
+        pkts: impl IntoIterator<Item = (S, Protocol), IntoIter: ExactSizeIterator>,
+        recycler: &PacketBatchRecycler,
+        sender: &impl ChannelSend<PacketBatch>,
+    ) {
+        let pkts = pkts.into_iter();
+        if pkts.len() != 0 {
+            let mut pkts = make_gossip_packet_batch(pkts, recycler, &self.stats);
+            self.introduce_myself(&mut pkts);
+            if let Err(TrySendError::Full(pkts)) = sender.try_send(pkts.into()) {
+                self.stats
+                    .gossip_packets_dropped_count
+                    .add_relaxed(pkts.len() as u64);
+            }
+        }
     }
 
     /// Wires in the Alpenglow MigrationStatus.
@@ -302,7 +417,7 @@ impl ClusterInfo {
         let pings = pings
             .into_iter()
             .map(|(addr, ping)| (addr, Protocol::PingMessage(ping)));
-        send_gossip_packets(pings, recycler, sender, &self.stats);
+        self.send_signed_gossip_packets(pings, recycler, sender);
     }
 
     #[cfg(any(test, feature = "dev-context-only-utils"))]
@@ -491,6 +606,7 @@ impl ClusterInfo {
         let id = new_keypair.pubkey();
         self.keypair.store(new_keypair);
         self.my_contact_info.write().unwrap().hot_swap_pubkey(id);
+        self.announce_my_identity_key();
         self.refresh_my_gossip_contact_info();
     }
 
@@ -1443,6 +1559,22 @@ impl ClusterInfo {
         )
         .filter_map(|(addr, data)| make_gossip_packet(addr, &data, &self.stats))
         .for_each(|pkt| packet_batch.push(pkt));
+        // PoC: ask for the keys of nodes whose signed records arrived
+        // before their keys did, from whoever delivered the records.
+        let key_requests = std::mem::take(&mut *self.key_requests.lock().unwrap());
+        let self_pubkey = self.id();
+        for (addr, nodes) in key_requests {
+            let nodes: Vec<Pubkey> = nodes.into_iter().collect();
+            for nodes in nodes.chunks(crate::protocol::MAX_KEY_REQUEST_NODES) {
+                let request = Protocol::KeyRequest(self_pubkey, nodes.to_vec());
+                if let Some(packet) = make_gossip_packet(addr, &request, &self.stats) {
+                    packet_batch.push(packet);
+                    crate::identity::KEYS_REQUESTED
+                        .fetch_add(nodes.len() as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        self.introduce_myself(&mut packet_batch);
         if !packet_batch.is_empty()
             && let Err(TrySendError::Full(packet_batch)) = sender.try_send(packet_batch.into())
         {
@@ -1654,7 +1786,8 @@ impl ClusterInfo {
     ) {
         let _st = ScopedTimer::from(&self.stats.handle_batch_pull_requests_time);
         if !requests.is_empty() {
-            let response = self.handle_pull_requests(recycler, requests, stakes);
+            let mut response = self.handle_pull_requests(recycler, requests, stakes);
+            self.introduce_myself(&mut response);
             if !response.is_empty()
                 && let Err(TrySendError::Full(response)) = response_sender.try_send(response.into())
             {
@@ -1669,7 +1802,13 @@ impl ClusterInfo {
         const INTERVAL_MS: u64 = 100;
         // epoch slots + votes ~= 1.5kB/slot ~= 4kB/s
         // Allow 10kB/s per staked validator.
-        const BYTES_PER_INTERVAL: usize = 1024;
+        //
+        // PoC: that is upstream's figure, for records with a 64-byte
+        // signature. With a Falcon-512 signature the smallest record grows
+        // from 161 to 771 bytes, so the same budget would carry a fifth of
+        // the records and a joining node would need several rounds to learn
+        // a cluster. The budget is scaled by the same factor: 50kB/s.
+        const BYTES_PER_INTERVAL: usize = 5 * 1024;
         const MAX_BUDGET_MULTIPLE: usize = 5; // allow budget build-up to 5x the interval default
         let num_staked = num_staked.max(2);
         self.outbound_budget.update(INTERVAL_MS, |bytes| {
@@ -1793,6 +1932,8 @@ impl ClusterInfo {
             };
             match value.data() {
                 CrdsData::ContactInfo(_) => 2 * score,
+                // PoC: nothing a node signed can be checked without its key.
+                CrdsData::IdentityKey(_) => 2 * score,
                 _ => score,
             }
         };
@@ -1913,7 +2054,63 @@ impl ClusterInfo {
             let pong = Pong::new(&ping, &keypair);
             (addr, Protocol::PongMessage(pong))
         });
-        send_gossip_packets(pongs, recycler, response_sender, &self.stats);
+        self.send_signed_gossip_packets(pongs, recycler, response_sender);
+    }
+
+    /// PoC: answers requests for node identity keys (`Protocol::KeyRequest`)
+    /// with the keys this node has learned, as IdentityKey records, which
+    /// prove themselves. Only an address that has answered this node's ping
+    /// is served (an answer is many times larger than the request), and
+    /// answers come out of the same budget as pull responses.
+    fn handle_batch_key_requests(
+        &self,
+        requests: Vec<(SocketAddr, Pubkey, Vec<Pubkey>)>,
+        recycler: &PacketBatchRecycler,
+        response_sender: &impl ChannelSend<PacketBatch>,
+    ) {
+        if requests.is_empty() {
+            return;
+        }
+        let keypair = self.keypair();
+        let self_pubkey = keypair.pubkey();
+        let keys = &self.sigverify_cache.keys;
+        let now = Instant::now();
+        let wallclock = timestamp();
+        let mut rng = rand::rng();
+        let mut responses = Vec::new();
+        for (addr, from, nodes) in requests {
+            if !ContactInfo::is_valid_address(&addr, &self.socket_addr_space) {
+                continue;
+            }
+            let (checked, ping) = {
+                let mut ping_cache = self.ping_cache.lock().unwrap();
+                ping_cache.check(&mut rng, &keypair, now, (from, addr))
+            };
+            if let Some(ping) = ping {
+                responses.push((addr, Protocol::PingMessage(ping)));
+            }
+            if !checked {
+                continue;
+            }
+            for node in nodes {
+                let Some(public_key) = keys.get(&node) else {
+                    continue;
+                };
+                let record = crate::identity::IdentityKey::from_public_key(
+                    node,
+                    wallclock,
+                    &public_key,
+                );
+                let record = CrdsValue::new(CrdsData::IdentityKey(record), &keypair);
+                if !self.outbound_budget.take(record.serialized_size()) {
+                    self.stats.gossip_pull_request_no_budget.add_relaxed(1);
+                    break;
+                }
+                crate::identity::KEY_REQUESTS_ANSWERED.fetch_add(1, Ordering::Relaxed);
+                responses.push((addr, Protocol::PullResponse(self_pubkey, vec![record])));
+            }
+        }
+        self.send_signed_gossip_packets(responses, recycler, response_sender);
     }
 
     fn handle_batch_pong_messages<I>(&self, pongs: I, now: Instant)
@@ -1954,6 +2151,7 @@ impl ClusterInfo {
         self.new_push_requests(stakes)
             .filter_map(|(addr, data)| make_gossip_packet(addr, &data, &self.stats))
             .for_each(|pkt| packet_batch.push(pkt));
+        self.introduce_myself(&mut packet_batch);
         if !packet_batch.is_empty()
             && let Err(TrySendError::Full(packet_batch)) =
                 response_sender.try_send(packet_batch.into())
@@ -2016,7 +2214,7 @@ impl ClusterInfo {
                     let mut prune_data = PruneData {
                         pubkey: self_pubkey,
                         prunes,
-                        signature: Signature::default(),
+                        signature: crate::identity::NodeSignature::none(),
                         destination,
                         wallclock,
                     };
@@ -2097,6 +2295,7 @@ impl ClusterInfo {
         let mut prune_messages = vec![];
         let mut ping_messages = vec![];
         let mut pong_messages = vec![];
+        let mut key_requests = vec![];
         for (from_addr, packet) in packets.drain(..).flatten() {
             match packet {
                 Protocol::PullRequest(filter, caller) => {
@@ -2140,12 +2339,14 @@ impl ClusterInfo {
                 Protocol::PruneMessage(_from, data) => prune_messages.push(data),
                 Protocol::PingMessage(ping) => ping_messages.push((from_addr, ping)),
                 Protocol::PongMessage(pong) => pong_messages.push((from_addr, pong)),
+                Protocol::KeyRequest(from, nodes) => key_requests.push((from_addr, from, nodes)),
             }
         }
+        self.handle_batch_key_requests(key_requests, recycler, response_sender);
         let pings = pings
             .into_iter()
             .map(|(addr, ping)| (addr, Protocol::PingMessage(ping)));
-        send_gossip_packets(pings, recycler, response_sender, &self.stats);
+        self.send_signed_gossip_packets(pings, recycler, response_sender);
         self.handle_batch_ping_messages(ping_messages, recycler, response_sender);
         self.handle_batch_prune_messages(prune_messages, stakes);
         self.handle_batch_push_messages(
@@ -2188,11 +2389,15 @@ impl ClusterInfo {
         self.stats
             .packets_received_count
             .add_relaxed(num_packets as u64);
-        fn verify_packet(
+        // PoC: verification happens in two steps. A value can only be
+        // verified once its origin's key is known, and the key often
+        // arrives in the same batch of packets (a node sends it in front of
+        // what it signs). So all packets are parsed first, the keys they
+        // announce are remembered, and only then are signatures checked.
+        fn parse_packet(
             packet: PacketRef,
             stakes: &HashMap<Pubkey, u64>,
             stats: &GossipStats,
-            sigverify_cache: &SigVerifyCache,
             is_full_alpenglow_epoch: bool,
         ) -> Option<(SocketAddr, Protocol)> {
             let result: wincode::ReadResult<Protocol> = packet
@@ -2216,10 +2421,7 @@ impl ClusterInfo {
                     return None;
                 }
             }
-            protocol.verify(sigverify_cache).then(|| {
-                stats.packets_received_verified_count.add_relaxed(1);
-                (packet.meta().socket_addr(), protocol)
-            })
+            Some((packet.meta().socket_addr(), protocol))
         }
         let stakes = epoch_specs
             .map(|es| es.current_epoch_staked_nodes())
@@ -2228,34 +2430,79 @@ impl ClusterInfo {
         let packets_verified: Vec<_> = {
             let _st = ScopedTimer::from(&self.stats.verify_gossip_packets_time);
             thread_pool.install(|| {
-                if packet_buf.len() == 1 {
-                    packet_buf[0]
-                        .par_iter()
-                        .filter_map(|packet| {
-                            verify_packet(
-                                packet,
-                                &stakes,
-                                &self.stats,
-                                &self.sigverify_cache,
-                                is_full_alpenglow_epoch,
-                            )
-                        })
-                        .collect()
-                } else {
-                    packet_buf
-                        .par_iter()
-                        .flatten()
-                        .filter_map(|packet| {
-                            verify_packet(
-                                packet,
-                                &stakes,
-                                &self.stats,
-                                &self.sigverify_cache,
-                                is_full_alpenglow_epoch,
-                            )
-                        })
-                        .collect()
+                let parsed: Vec<(SocketAddr, Protocol)> = packet_buf
+                    .par_iter()
+                    .flatten()
+                    .filter_map(|packet| {
+                        parse_packet(packet, &stakes, &self.stats, is_full_alpenglow_epoch)
+                    })
+                    .collect();
+                let keys = &self.sigverify_cache.keys;
+                for (_, protocol) in &parsed {
+                    protocol.learn_identity_keys(keys);
                 }
+                // A message signed by a node whose key has not arrived yet
+                // (it was relayed ahead of the key, or packets changed
+                // order) is set aside for a moment rather than dropped, and
+                // checked once the key is known or the wait is over.
+                let now = Instant::now();
+                let (mut ready, waiting): (Vec<_>, Vec<_>) = parsed
+                    .into_iter()
+                    .partition(|(_, protocol)| !protocol.awaits_key(keys));
+                let num_fresh = ready.len();
+                {
+                    let mut awaiting_key = self.awaiting_key.lock().unwrap();
+                    let mut kept = VecDeque::with_capacity(awaiting_key.len());
+                    for (since, addr, protocol) in awaiting_key.drain(..) {
+                        if now.duration_since(since) < AWAITING_KEY_HOLD
+                            && protocol.awaits_key(keys)
+                        {
+                            kept.push_back((since, addr, protocol));
+                        } else {
+                            ready.push((addr, protocol));
+                        }
+                    }
+                    crate::identity::MESSAGES_HELD_FOR_KEY
+                        .fetch_add(waiting.len() as u64, Ordering::Relaxed);
+                    // Ask whoever delivered them for the missing keys: it
+                    // verified these records, so it has them.
+                    {
+                        let mut key_requested = self.key_requested.lock().unwrap();
+                        let mut key_requests = self.key_requests.lock().unwrap();
+                        for (addr, protocol) in &waiting {
+                            for node in protocol.unknown_signers(keys) {
+                                let recent = key_requested.get(&(*addr, node)).is_some_and(|at| {
+                                    now.duration_since(*at) < KEY_REQUEST_INTERVAL
+                                });
+                                if !recent {
+                                    key_requested.put((*addr, node), now);
+                                    key_requests.entry(*addr).or_default().insert(node);
+                                }
+                            }
+                        }
+                    }
+                    kept.extend(waiting.into_iter().map(|(addr, protocol)| (now, addr, protocol)));
+                    while kept.len() > AWAITING_KEY_CAPACITY {
+                        kept.pop_front();
+                    }
+                    *awaiting_key = kept;
+                }
+                ready
+                    .into_par_iter()
+                    .enumerate()
+                    .filter_map(|(index, (addr, mut protocol))| {
+                        protocol
+                            .verify_and_filter(&self.sigverify_cache)
+                            .then(|| {
+                                self.stats.packets_received_verified_count.add_relaxed(1);
+                                if index >= num_fresh {
+                                    crate::identity::HELD_MESSAGES_VERIFIED
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                (addr, protocol)
+                            })
+                    })
+                    .collect()
             })
         };
         if !packets_verified.is_empty()
@@ -2543,7 +2790,10 @@ fn discard_different_shred_version(
         // check_pull_request_shred_version).
         Protocol::PullRequest(..) => return,
         // No CRDS values in Prune, Ping and Pong messages.
-        Protocol::PruneMessage(_, _) | Protocol::PingMessage(_) | Protocol::PongMessage(_) => {
+        Protocol::PruneMessage(_, _)
+        | Protocol::PingMessage(_)
+        | Protocol::PongMessage(_)
+        | Protocol::KeyRequest(..) => {
             return;
         }
     };
@@ -2600,23 +2850,6 @@ fn verify_gossip_addr<R: Rng + CryptoRng>(
         pings.push((addr, ping));
     }
     out
-}
-
-fn send_gossip_packets<S: Borrow<SocketAddr>>(
-    pkts: impl IntoIterator<Item = (S, Protocol), IntoIter: ExactSizeIterator>,
-    recycler: &PacketBatchRecycler,
-    sender: &impl ChannelSend<PacketBatch>,
-    stats: &GossipStats,
-) {
-    let pkts = pkts.into_iter();
-    if pkts.len() != 0 {
-        let pkts = make_gossip_packet_batch(pkts, recycler, stats);
-        if let Err(TrySendError::Full(pkts)) = sender.try_send(pkts.into()) {
-            stats
-                .gossip_packets_dropped_count
-                .add_relaxed(pkts.len() as u64);
-        }
-    }
 }
 
 fn make_gossip_packet_batch<S: Borrow<SocketAddr>>(
@@ -3809,8 +4042,9 @@ mod tests {
         );
         cluster_info.flush_push_queue();
         let entries = cluster_info.get_duplicate_shreds(&mut cursor);
-        // One duplicate shred proof is split into 3 chunks.
-        assert_eq!(3, entries.len());
+        // One duplicate shred proof is split into 6 chunks (3 upstream; a
+        // chunk carries less next to a Falcon-512 signature).
+        assert_eq!(6, entries.len());
         for (i, shred_data) in entries.iter().enumerate() {
             assert_eq!(shred_data.from, host1_key.pubkey());
             assert_eq!(shred_data.slot, 53084024);
@@ -3829,8 +4063,8 @@ mod tests {
         );
         cluster_info.flush_push_queue();
         let entries1 = cluster_info.get_duplicate_shreds(&mut cursor);
-        // One duplicate shred proof is split into 3 chunks.
-        assert_eq!(3, entries1.len());
+        // One duplicate shred proof is split into 6 chunks.
+        assert_eq!(6, entries1.len());
         for (i, shred_data) in entries1.iter().enumerate() {
             assert_eq!(shred_data.from, host1_key.pubkey());
             assert_eq!(shred_data.slot, 53084025);

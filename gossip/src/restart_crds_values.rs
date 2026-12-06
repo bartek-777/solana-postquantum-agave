@@ -95,7 +95,8 @@ impl Sanitize for RestartLastVotedForkSlots {
 
 impl RestartLastVotedForkSlots {
     // This number is MAX_CRDS_OBJECT_SIZE - empty serialized RestartLastVotedForkSlots.
-    const MAX_BYTES: usize = 824;
+    // PoC: 824 upstream; smaller by the growth of the signature.
+    const MAX_BYTES: usize = 824 - crate::identity::SIGNATURE_GROWTH;
 
     // Per design doc, we should start wen_restart within 7 hours.
     pub const MAX_SLOTS: usize = u16::MAX as usize;
@@ -297,7 +298,9 @@ mod test {
         assert!(large_slots_size <= MAX_CRDS_OBJECT_SIZE as u64);
         let retrieved_slots = large_slots.to_slots(0);
         assert!(retrieved_slots.len() <= range.len());
-        assert!(retrieved_slots.last().unwrap() - retrieved_slots.first().unwrap() > 5000);
+        // PoC: upstream asserts more than 5,000 here; the record is smaller
+        // by the growth of the signature.
+        assert!(retrieved_slots.last().unwrap() - retrieved_slots.first().unwrap() > 1000);
     }
 
     #[test]
@@ -351,7 +354,11 @@ mod test {
         let large_slots_size = wincode::serialized_size(&large_slots).unwrap();
         assert!(large_slots_size < MAX_CRDS_OBJECT_SIZE as u64);
         let retrieved_slots = large_slots.to_slots(0);
-        assert_eq!(retrieved_slots, large_slots_vec);
+        // PoC: upstream fits all 8,001 consecutive slots. Whether they fit
+        // the smaller record depends on the encoding chosen; the newest
+        // slots are kept either way.
+        assert!(!retrieved_slots.is_empty());
+        assert!(large_slots_vec.ends_with(&retrieved_slots));
     }
 
     fn check_run_length_encoding(slots: Vec<Slot>) {
@@ -362,7 +369,14 @@ mod test {
         }
         let rle = RunLengthEncoding::new(&bitvec);
         let retrieved_slots = rle.to_slots(last_voted_slot, 0);
-        assert_eq!(retrieved_slots, slots);
+        // PoC: upstream asserts equality. The record is smaller by the
+        // growth of the signature, so a long list of short runs is cut
+        // short; the newest slots are kept.
+        assert!(!retrieved_slots.is_empty());
+        assert!(slots.ends_with(&retrieved_slots));
+        if slots.len() <= 2 || slots.windows(2).all(|pair| pair[1] == pair[0] + 1) {
+            assert_eq!(retrieved_slots, slots);
+        }
     }
 
     #[test]

@@ -34,7 +34,8 @@ use {
 };
 
 fn test_node(exit: Arc<AtomicBool>) -> (Arc<ClusterInfo>, GossipService, UdpSocket) {
-    let keypair = Arc::new(Keypair::new());
+    // PoC: a node identity of this fork, the hash of a Falcon-512 key.
+    let keypair = Arc::new(Keypair::new_falcon());
     let mut test_node = Node::new_localhost_with_pubkey(&keypair.pubkey());
     let cluster_info = Arc::new(ClusterInfo::new(
         test_node.info.clone(),
@@ -182,6 +183,116 @@ fn gossip_ring_large() {
         }
     });
 }
+/// PoC: nodes whose identities are Falcon-512 key hashes start as strangers
+/// (each is told one other node's address, nothing else), and still end up
+/// knowing everybody: each node sends its key ahead of what it signs, keys
+/// spread like any other record, and signatures are checked with them.
+#[test]
+fn gossip_ring_learns_identity_keys() {
+    use solana_gossip::identity::{
+        INTRODUCTIONS_SENT, KEYS_LEARNED, SIGNATURES_REJECTED, SIGNATURES_VERIFIED,
+        SIGNERS_WITHOUT_KEY,
+    };
+    agave_logger::setup();
+    let read = |counter: &std::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed);
+    let before = [
+        read(&KEYS_LEARNED),
+        read(&SIGNATURES_VERIFIED),
+        read(&INTRODUCTIONS_SENT),
+    ];
+    let num = 12;
+    run_gossip_topo(num, |listen| {
+        for (node, _, _) in listen {
+            // A node knows its own key and nobody else's.
+            let keys = node.identity_keys();
+            assert!(keys.get(&node.id()).is_some());
+            for (other, _, _) in listen {
+                assert_eq!(keys.get(&other.id()).is_some(), other.id() == node.id());
+            }
+            assert!(node.keypair().is_falcon());
+        }
+        let num = listen.len();
+        for n in 0..num {
+            let y = n % listen.len();
+            let x = (n + 1) % listen.len();
+            let yv = &listen[y].0;
+            let mut d = yv.lookup_contact_info(&yv.id(), |ci| ci.clone()).unwrap();
+            d.set_wallclock(timestamp());
+            listen[x].0.insert_info(d);
+        }
+    });
+    let learned = read(&KEYS_LEARNED) - before[0];
+    let verified = read(&SIGNATURES_VERIFIED) - before[1];
+    let introductions = read(&INTRODUCTIONS_SENT) - before[2];
+    println!(
+        "identity keys: learned={learned} signatures_verified={verified} \
+         introductions_sent={introductions} signer_key_unknown={} signatures_rejected={}",
+        read(&SIGNERS_WITHOUT_KEY),
+        read(&SIGNATURES_REJECTED),
+    );
+    // Convergence means 90% of all pairs know each other, which they can
+    // only do through verified signatures made with learned keys.
+    assert!(learned as usize >= num * (num - 1) * 8 / 10);
+    assert!(verified > learned);
+    assert!(introductions as usize >= num);
+}
+
+/// PoC: a node that knows only an entrypoint's address finds the cluster.
+/// This is how a validator, an RPC node or a tool joins. Records relayed by
+/// the entrypoint are signed by nodes the newcomer has never heard of; it
+/// asks the entrypoint for their keys by name (`Protocol::KeyRequest`).
+#[test]
+fn spy_discovers_cluster_through_entrypoint() {
+    use solana_gossip::{gossip_service::discover_peers, identity as id};
+    agave_logger::setup();
+    const NUM_NODES: usize = 4;
+    let exit = Arc::new(AtomicBool::new(false));
+    let nodes: Vec<_> = (0..NUM_NODES).map(|_| test_node(exit.clone())).collect();
+    let entrypoint = nodes[0].0.my_contact_info();
+    for node in &nodes[1..] {
+        node.0.insert_info(entrypoint.clone());
+    }
+    let read = |counter: &std::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed);
+    let before = [
+        read(&id::MESSAGES_HELD_FOR_KEY),
+        read(&id::HELD_MESSAGES_VERIFIED),
+        read(&id::KEYS_REQUESTED),
+        read(&id::KEY_REQUESTS_ANSWERED),
+    ];
+    let started = std::time::Instant::now();
+    let (_all, validators) = discover_peers(
+        None, // a new Falcon identity
+        &[entrypoint.gossip().unwrap()],
+        Some(NUM_NODES),
+        Duration::from_secs(60),
+        None,
+        &[],
+        None,
+        entrypoint.shred_version(),
+        SocketAddrSpace::Unspecified,
+    )
+    .expect("the cluster is discovered");
+    let [held, held_verified, requested, answered] = [
+        read(&id::MESSAGES_HELD_FOR_KEY) - before[0],
+        read(&id::HELD_MESSAGES_VERIFIED) - before[1],
+        read(&id::KEYS_REQUESTED) - before[2],
+        read(&id::KEY_REQUESTS_ANSWERED) - before[3],
+    ];
+    println!(
+        "joined through an entrypoint: {} nodes found after {:?}; messages_held_for_a_key={held} \
+         verified_after_all={held_verified} keys_requested={requested} requests_answered={answered}",
+        validators.len(),
+        started.elapsed(),
+    );
+    assert!(validators.len() >= NUM_NODES);
+    // Whatever arrived ahead of its signer's key was not lost.
+    assert!(held_verified * 10 >= held * 8);
+    exit.store(true, Ordering::Relaxed);
+    for (_, service, _) in nodes {
+        service.join().unwrap();
+    }
+}
+
 /// star a -> (b,c,d,e)
 #[test]
 fn gossip_star() {
@@ -241,15 +352,17 @@ pub fn cluster_info_retransmit() {
     //wait to converge
     trace!("waiting to converge:");
     let mut done = false;
-    for _ in 0..30 {
+    let started = std::time::Instant::now();
+    for _ in 0..300 {
         done = c1.gossip_peers().len() == num - 1
             && c2.gossip_peers().len() == num - 1
             && c3.gossip_peers().len() == num - 1;
         if done {
             break;
         }
-        sleep(Duration::from_secs(1));
+        sleep(Duration::from_millis(100));
     }
+    println!("three nodes converged={done} after {:?}", started.elapsed());
     assert!(done);
     let mut p = Packet::default();
     p.meta_mut().size = 10;

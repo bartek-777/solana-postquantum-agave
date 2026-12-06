@@ -106,7 +106,7 @@ pub enum GossipRoute<'a> {
     PushMessage(/*from:*/ &'a Pubkey),
 }
 
-type CrdsCountsArray = [usize; 14];
+type CrdsCountsArray = [usize; 15];
 
 pub(crate) struct CrdsDataStats {
     pub(crate) counts: CrdsCountsArray,
@@ -788,7 +788,7 @@ impl CrdsDataStats {
                 ),
                 (
                     "signature",
-                    last_four_chars(&entry.value.signature().to_string()),
+                    last_four_chars(&entry.value.hash().to_string()),
                     Option<String>
                 ),
                 (
@@ -820,6 +820,7 @@ impl CrdsDataStats {
             CrdsData::ContactInfo(_) => 11,
             CrdsData::RestartLastVotedForkSlots(_) => 12,
             CrdsData::RestartHeaviestFork(_) => 13,
+            CrdsData::IdentityKey(_) => 14,
             // Update CrdsCountsArray if new items are added here.
         }
     }
