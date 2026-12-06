@@ -101,6 +101,7 @@ pub fn spawn_shred_sigverify(
         let mut rng = rand::rng();
         let deduper = Deduper::<2, [u8]>::new(&mut rng, DEDUPER_NUM_BITS);
         let mut shred_buffer = Vec::with_capacity(SIGVERIFY_SHRED_BATCH_SIZE);
+        let mut predominant_root = crate::predominant_root::PredominantRootFilter::default();
         loop {
             if deduper.maybe_reset(&mut rng, DEDUPER_FALSE_POSITIVE_RATE, DEDUPER_RESET_CYCLE) {
                 stats.num_deduper_saturations += 1;
@@ -123,6 +124,7 @@ pub fn spawn_shred_sigverify(
                 &cache,
                 &mut stats,
                 &mut shred_buffer,
+                &mut predominant_root,
             ) {
                 Ok(()) => (),
                 Err(ShredSigverifyError::RecvTimeout) => (),
@@ -154,9 +156,28 @@ fn run_shred_sigverify<const K: usize>(
     cache: &RwLock<LruCache>,
     stats: &mut ShredSigVerifyStats,
     shred_buffer: &mut Vec<PacketBatch>,
+    predominant_root: &mut crate::predominant_root::PredominantRootFilter,
 ) -> Result<(), ShredSigverifyError> {
-    const RECV_TIMEOUT: Duration = Duration::from_secs(1);
-    let packets = shred_fetch_receiver.recv_timeout(RECV_TIMEOUT)?;
+    // Short enough that shreds held by the predominant-root filter are
+    // released on time when no new packet arrives.
+    const RECV_TIMEOUT: Duration = Duration::from_millis(100);
+    let packets = match shred_fetch_receiver.recv_timeout(RECV_TIMEOUT) {
+        Ok(packets) => packets,
+        Err(RecvTimeoutError::Timeout) => {
+            let mut released = Vec::new();
+            predominant_root.release_overdue(Instant::now(), &mut released);
+            if !released.is_empty() {
+                verified_sender.send(
+                    released
+                        .into_iter()
+                        .map(|shred| (shred, /*is_repaired:*/ false, BlockLocation::Original))
+                        .collect(),
+                )?;
+            }
+            return Err(ShredSigverifyError::RecvTimeout);
+        }
+        Err(err) => return Err(err.into()),
+    };
     stats.num_packets += packets.len();
     shred_buffer.push(packets);
     for packets in shred_fetch_receiver
@@ -202,14 +223,36 @@ fn run_shred_sigverify<const K: usize>(
         let bank_forks = bank_forks.read().unwrap();
         (bank_forks.working_bank(), bank_forks.root_bank())
     };
+    // PoC (white paper 5.3): under Alpenglow a shred is accepted because the
+    // node that sent it proves, with a pairwise MAC, that it is a validator
+    // we hold an authenticated channel from; the leader's signature is not
+    // on the wire. Before Alpenglow the leader's signature is checked as
+    // upstream.
+    let fragments_carry_mac = bank_forks
+        .read()
+        .unwrap()
+        .migration_status()
+        .is_alpenglow_enabled();
     thread_pool.install(|| {
-        par_verify_packets(
-            &keypair.pubkey(),
-            &working_bank,
-            leader_schedule_cache,
-            shred_buffer,
-            cache,
-        )
+        if fragments_carry_mac {
+            par_verify_fragment_auth(
+                &keypair.pubkey(),
+                &root_bank,
+                &working_bank,
+                cluster_info,
+                leader_schedule_cache,
+                cluster_nodes_cache,
+                shred_buffer,
+            )
+        } else {
+            par_verify_packets(
+                &keypair.pubkey(),
+                &working_bank,
+                leader_schedule_cache,
+                shred_buffer,
+                cache,
+            )
+        }
     });
     stats.num_discards_post += count_discards(shred_buffer);
     // Verify retransmitter's signature, and resign shreds
@@ -230,6 +273,7 @@ fn run_shred_sigverify<const K: usize>(
                     cluster_nodes_cache,
                     stats,
                     keypair,
+                    fragments_carry_mac,
                 )
                 .is_err()
                 {
@@ -272,6 +316,20 @@ fn run_shred_sigverify<const K: usize>(
             _ => unreachable!("EvictingSender holds on to both ends of the channel"),
         }
     }
+    // PoC (white paper 5.3): of the shreds that came through Turbine, only
+    // those matching the predominant Merkle root of their erasure batch go
+    // on to the store. Forwarding above is not held back by this.
+    let shreds = if fragments_carry_mac {
+        let now = Instant::now();
+        let mut released = Vec::with_capacity(shreds.len());
+        for shred in shreds {
+            predominant_root.push(shred, now, &mut released);
+        }
+        predominant_root.release_overdue(now, &mut released);
+        released
+    } else {
+        shreds
+    };
     // Send all shreds to window service to be inserted into blockstore.
     let shreds = shreds
         .into_iter()
@@ -316,6 +374,7 @@ fn maybe_verify_and_resign_packet(
     cluster_nodes_cache: &ClusterNodesCache<RetransmitStage>,
     stats: &ShredSigVerifyStats,
     keypair: &Keypair,
+    fragments_carry_mac: bool,
 ) -> Result<(), ResignError> {
     let repair = packet.meta().repair();
     let shred = get_shred(packet.as_ref()).ok_or(shred::Error::InvalidPacketSize)?;
@@ -323,7 +382,15 @@ fn maybe_verify_and_resign_packet(
     if is_signed {
         // Repair packets do not follow turbine tree and
         // are verified using the trailing nonce.
+        //
+        // PoC: under Alpenglow the node that sent the shred has already
+        // proven itself with the pairwise MAC and been checked to be the
+        // shred's relay (`par_verify_fragment_auth`). The retransmitter's
+        // signature is an Ed25519 signature by the Turbine parent: a node
+        // identity of this fork cannot make one, and under Rotor the sender
+        // is not the Turbine parent anyway. So it is not checked.
         if !repair
+            && !fragments_carry_mac
             && !verify_retransmitter_signature(
                 shred,
                 root_bank,
@@ -428,6 +495,110 @@ fn par_verify_packets(
             .chain(std::iter::once((Slot::MAX, Pubkey::default())))
             .collect();
     par_verify_shreds(packets, &leader_slots, cache);
+}
+
+/// PoC (white paper 5.3): keeps only shreds whose sender's MAC tag verifies
+/// (see [`crate::fragment_auth`]) and whose sender is a node that should be
+/// sending this shred to us, then blanks the field. Shreds for slots with an
+/// unknown leader, or that this node leads itself, are dropped as upstream.
+///
+/// "nodes ... only store shreds forwarded by valid relays": for a shred
+/// that arrived through Turbine the valid senders are the slot's leader
+/// (which sends to the root of the tree and to the next leader) and this
+/// node's parent in the tree for that shred. A node without stake has no
+/// fixed place in the tree, so it accepts any validator it holds a channel
+/// from; so does any node for repaired shreds, which come from whichever
+/// peer was asked.
+fn par_verify_fragment_auth(
+    self_pubkey: &Pubkey,
+    root_bank: &Bank,
+    working_bank: &Bank,
+    cluster_info: &ClusterInfo,
+    leader_schedule_cache: &LeaderScheduleCache,
+    cluster_nodes_cache: &ClusterNodesCache<RetransmitStage>,
+    packets: &mut [PacketBatch],
+) {
+    // Marks the packets to discard as a side effect.
+    let leaders: SlotPubkeys =
+        get_slot_leaders(self_pubkey, packets, leader_schedule_cache, working_bank)
+            .filter_map(|(slot, leader)| Some((slot, leader?)))
+            .collect();
+    let cluster_nodes: std::collections::HashMap<Slot, _> = leaders
+        .keys()
+        .map(|slot| {
+            (
+                *slot,
+                cluster_nodes_cache.get(*slot, root_bank, working_bank, cluster_info),
+            )
+        })
+        .collect();
+    let has_stake = working_bank
+        .current_epoch_staked_nodes()
+        .get(self_pubkey)
+        .is_some_and(|stake| *stake > 0);
+    let auth = crate::fragment_auth::FragmentAuth::new(*self_pubkey);
+    let is_valid_sender = |shred: &[u8], sender: &Pubkey, repaired: bool| -> bool {
+        if repaired {
+            return true;
+        }
+        let Some(shred_id) = shred::layout::get_shred_id(shred) else {
+            return false;
+        };
+        let Some(leader) = leaders.get(&shred_id.slot()) else {
+            // Without the leader nobody can be checked; a node without
+            // stake was never checked before Rotor either.
+            return !has_stake;
+        };
+        if sender == leader {
+            return true;
+        }
+        // Rotor (white paper 2.2): everybody but the leader gets the shred
+        // from its relay, whether they have stake or not.
+        if let Some(relay) = cluster_nodes
+            .get(&shred_id.slot())
+            .and_then(|cluster_nodes| cluster_nodes.rotor_relay(leader, &shred_id))
+        {
+            return &relay == sender;
+        }
+        if !has_stake {
+            return true;
+        }
+        let parent = cluster_nodes.get(&shred_id.slot()).and_then(|cluster_nodes| {
+            cluster_nodes
+                .get_retransmit_parent(leader, &shred_id, DATA_PLANE_FANOUT)
+                .ok()
+                .flatten()
+        });
+        // No parent: this node is the root for the shred, and only the
+        // leader sends to the root.
+        parent.as_ref() == Some(sender)
+    };
+    packets.par_iter_mut().for_each(|batch| {
+        batch.par_iter_mut().for_each(|mut packet| {
+            if packet.meta().discard() {
+                return;
+            }
+            let repaired = packet.meta().repair();
+            let verified = get_shred(packet.as_ref()).is_some_and(|shred| {
+                auth.verify(shred).is_ok_and(|sender| {
+                    let valid = is_valid_sender(shred, &sender, repaired);
+                    if !valid {
+                        crate::fragment_auth::FRAGMENTS_FROM_WRONG_SENDER
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    valid
+                })
+            }) && matches!(
+                shred::layout::with_shred_mut(&mut packet, |shred| {
+                    shred::layout::clear_fragment_auth(shred).is_some()
+                }),
+                Ok(true)
+            );
+            if !verified {
+                packet.meta_mut().set_discard(true);
+            }
+        });
+    });
 }
 
 // Returns pubkey of leaders for shred slots referenced in the packets.
@@ -739,6 +910,7 @@ mod tests {
                     &cluster_nodes_cache,
                     &stats,
                     &keypair,
+                    false,
                 )
                 .expect("packet should pass the verification");
                 assert!(!packet.meta().discard());
@@ -760,6 +932,7 @@ mod tests {
                     &cluster_nodes_cache,
                     &stats,
                     &keypair,
+                    false,
                 )
                 .expect("packet should pass the verification");
                 assert!(!bytes_packet.meta().discard());
@@ -781,6 +954,7 @@ mod tests {
                     &cluster_nodes_cache,
                     &stats,
                     &keypair,
+                    false,
                 )
                 .expect("packet should pass the verification");
                 assert!(!packet.meta().discard());
@@ -799,6 +973,7 @@ mod tests {
                     &cluster_nodes_cache,
                     &stats,
                     &keypair,
+                    false,
                 )
                 .expect("packet should pass the verification");
                 assert!(!packet.meta().discard());

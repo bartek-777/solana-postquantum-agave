@@ -26,7 +26,7 @@ use {
         blockstore::Blockstore,
         blockstore_db::{DBPinnableSlice, WriteBatch},
         leader_schedule_cache::LeaderScheduleCache,
-        shred::{MAX_FEC_SETS_PER_SLOT, Shred},
+        shred::{self, MAX_FEC_SETS_PER_SLOT, Shred},
     },
     solana_measure::measure::Measure,
     solana_metrics::inc_new_counter_error,
@@ -576,6 +576,14 @@ pub fn broadcast_shreds(
         next_broadcast_leader_pubkey(leader_schedule_cache, &working_bank, &my_pubkey, slot)
     };
 
+    // PoC (white paper 5.3): under Alpenglow each shred goes out with a MAC
+    // tag for the one node it is sent to, in place of our signature.
+    let fragment_auth = bank_forks
+        .read()
+        .unwrap()
+        .migration_status()
+        .is_alpenglow_enabled()
+        .then(|| crate::fragment_auth::FragmentAuth::new(my_pubkey));
     let grouped_shreds = shreds.iter().chunk_by(|shred| shred.slot());
     let packets = grouped_shreds.into_iter().flat_map(|(slot, shreds)| {
         let cluster_nodes = cluster_nodes_cache.get(slot, &root_bank, &working_bank, cluster_info);
@@ -587,31 +595,72 @@ pub fn broadcast_shreds(
                         .filter(|addr| !addr.is_ipv6() && socket_addr_space.check(addr))
                 })
                 .flatten()
+                .map(|addr| (leader, addr))
         });
+        // PoC (white paper 2.2): under Alpenglow a shred goes to its Rotor
+        // relay only, which passes it to the next leader before anyone
+        // else; when we are the relay ourselves it goes to everybody.
+        let next_window_leader = fragment_auth.is_some().then(|| {
+            leader_schedule_cache
+                .slot_leader_at(
+                    slot.saturating_add(NUM_CONSECUTIVE_LEADER_SLOTS.get() as Slot),
+                    Some(&working_bank),
+                )
+                .map(|leader| leader.id)
+        });
+        let fragment_auth_enabled = fragment_auth.is_some();
         shreds.flat_map(move |shred| {
             let key = shred.id();
-            let maybe_standard_broadcast_peer = cluster_nodes
-                .get_broadcast_peer(&key)
-                .and_then(|ci| ci.tvu(Protocol::UDP))
-                .filter(|addr| !addr.is_ipv6() && socket_addr_space.check(addr));
+            if let Some(peers) = next_window_leader.as_ref().and_then(|next_leader| {
+                cluster_nodes.get_rotor_broadcast_peers(
+                    &key,
+                    next_leader.as_ref(),
+                    socket_addr_space,
+                )
+            }) {
+                debug_assert!(fragment_auth_enabled);
+                return itertools::Either::Left(
+                    peers
+                        .into_iter()
+                        .map(move |(node, addr)| (shred.payload(), node, addr)),
+                );
+            }
+            itertools::Either::Right({
+            let maybe_standard_broadcast_peer =
+                cluster_nodes.get_broadcast_peer(&key).and_then(|node| {
+                    node.tvu(Protocol::UDP)
+                        .filter(|addr| !addr.is_ipv6() && socket_addr_space.check(addr))
+                        .map(|addr| (*node.pubkey(), addr))
+                });
             // only send to next leader if not standard broadcast peer
-            let maybe_next_leader =
-                maybe_next_leader_udp.filter(|addr| Some(*addr) != maybe_standard_broadcast_peer);
+            let maybe_next_leader = maybe_next_leader_udp.filter(|(_, addr)| {
+                Some(*addr) != maybe_standard_broadcast_peer.map(|(_, addr)| addr)
+            });
             [maybe_next_leader, maybe_standard_broadcast_peer]
                 .into_iter()
-                .filter_map(move |tvu_addr: Option<SocketAddr>| {
-                    tvu_addr.map(|addr| (shred.payload(), addr))
-                })
+                .flatten()
+                .map(move |(node, addr)| (shred.payload(), node, addr))
+            })
         })
     });
+    // With fragment authentication every destination gets its own copy.
+    let packets: Vec<(shred::Payload, SocketAddr)> = match &fragment_auth {
+        Some(fragment_auth) => packets
+            .filter_map(|(payload, node, addr)| {
+                Some((shred::Payload::from(fragment_auth.seal(payload, &node)?), addr))
+            })
+            .collect(),
+        None => packets
+            .map(|(payload, _node, addr)| (payload.clone(), addr))
+            .collect(),
+    };
     let mut num_packets = 0;
     match socket {
         BroadcastSocket::Udp(s) => {
-            let packets: Vec<_> = packets.collect();
             let batch_len = packets.len();
             num_packets += batch_len;
             let mut send_mmsg_time = Measure::start("send_mmsg");
-            match batch_send(s, packets) {
+            match batch_send(s, packets.iter().map(|(payload, addr)| (payload, *addr))) {
                 Ok(num_sent) => transmit_stats.dropped_packets_udp += batch_len - num_sent,
                 Err(SendPktsError::IoError(ioerr)) => result = Err(Error::Io(ioerr)),
             }
@@ -619,9 +668,9 @@ pub fn broadcast_shreds(
             transmit_stats.send_mmsg_elapsed += send_mmsg_time.as_us();
         }
         BroadcastSocket::Xdp(s) => {
-            for (idx, (payload, addr)) in packets.enumerate() {
+            for (idx, (payload, addr)) in packets.into_iter().enumerate() {
                 num_packets += 1;
-                if let Err(e) = s.try_send(idx, addr, payload.bytes.clone()) {
+                if let Err(e) = s.try_send(idx, addr, payload.bytes) {
                     log::warn!("xdp channel full: {e:?}");
                     transmit_stats.dropped_packets_xdp += 1;
                     result = Err(Error::XdpChannelFull);

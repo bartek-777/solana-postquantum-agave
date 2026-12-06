@@ -1,6 +1,7 @@
 use {
     crate::{broadcast_stage::BroadcastStage, retransmit_stage::RetransmitStage},
     agave_feature_set::{self as feature_set},
+    agave_votor_messages::ax::relays,
     itertools::Either,
     lazy_lru::LruCache,
     rand::{Rng, RngCore, SeedableRng, seq::SliceRandom},
@@ -17,7 +18,9 @@ use {
         weighted_shuffle::WeightedShuffle,
     },
     solana_keypair::Keypair,
-    solana_ledger::shred::{ShredId, filter::check_feature_activation_from_bank},
+    solana_ledger::shred::{
+        DATA_SHREDS_PER_FEC_BLOCK, ShredId, ShredType, filter::check_feature_activation_from_bank,
+    },
     solana_native_token::LAMPORTS_PER_SOL,
     solana_net_utils::SocketAddrSpace,
     solana_pubkey::Pubkey,
@@ -32,7 +35,10 @@ use {
         iter::repeat_with,
         marker::PhantomData,
         net::SocketAddr,
-        sync::{Arc, OnceLock, RwLock},
+        sync::{
+            Arc, OnceLock, RwLock,
+            atomic::{AtomicU64, Ordering as AtomicOrdering},
+        },
         time::{Duration, Instant},
     },
     thiserror::Error,
@@ -46,6 +52,31 @@ thread_local! {
 
 pub(crate) const DATA_PLANE_FANOUT: usize = 200;
 pub(crate) const MAX_NUM_TURBINE_HOPS: usize = 4;
+
+// PoC (white paper 2.2): a slice of Rotor is one erasure batch, and its Γ
+// shreds are the batch's data and coding shreds.
+const _: () = assert!(relays::RELAYS == 2 * DATA_SHREDS_PER_FEC_BLOCK);
+// Relay lists kept per set of cluster nodes, one per slice.
+const ROTOR_RELAYS_CACHE_CAPACITY: usize = 4096;
+
+/// PoC counters for Rotor, read by tests: shreds the leader sent to their
+/// relay, shreds the leader sent to everybody as its own relay, shreds a
+/// relay sent to everybody, and shreds a node received without being their
+/// relay (which it passes on to nobody).
+pub static ROTOR_SHREDS_SENT_TO_RELAY: AtomicU64 = AtomicU64::new(0);
+pub static ROTOR_SHREDS_LEADER_WAS_RELAY: AtomicU64 = AtomicU64::new(0);
+pub static ROTOR_SHREDS_RELAYED: AtomicU64 = AtomicU64::new(0);
+pub static ROTOR_SHREDS_NOT_RELAYED: AtomicU64 = AtomicU64::new(0);
+
+/// PoC (white paper 2.2): how the shreds of a slot travel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dissemination {
+    /// Agave's tree: every node passes a shred on to its children.
+    Turbine,
+    /// Rotor: the leader sends each shred to one relay, which sends it to
+    /// every other node, the next leader first.
+    Rotor { next_leader: Option<Pubkey> },
+}
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -86,6 +117,13 @@ pub struct ClusterNodes<T> {
     // Shuffles by weights = stakes
     weighted_shuffle: WeightedShuffle,
     use_cha_cha_8: bool,
+    // PoC: who is behind each address shreds are sent to; built on first use.
+    tvu_addr_index: OnceLock<HashMap<SocketAddr, Pubkey>>,
+    // PoC (Rotor): stakes of the staked nodes, which are the first entries
+    // of `nodes` and the same on every node of the cluster.
+    rotor_stakes: Vec<u64>,
+    // PoC (Rotor): the relays of the slices seen lately.
+    rotor_relays: RwLock<LruCache<(Slot, /*slice:*/ u32, /*leader:*/ Pubkey), [u16; relays::RELAYS]>>,
     _phantom: PhantomData<T>,
 }
 
@@ -258,7 +296,172 @@ impl ClusterNodes<BroadcastStage> {
     }
 }
 
+impl<T> ClusterNodes<T> {
+    /// PoC (white paper 5.3): the node behind the address `addr` that shreds
+    /// are sent to, needed to pick the MAC key for it.
+    pub fn node_at_tvu_addr(&self, addr: &SocketAddr) -> Option<Pubkey> {
+        self.tvu_addr_index
+            .get_or_init(|| {
+                self.nodes
+                    .iter()
+                    .filter_map(|node| {
+                        let contact_info = node.contact_info()?;
+                        Some((contact_info.tvu(Protocol::UDP)?, *contact_info.pubkey()))
+                    })
+                    .collect()
+            })
+            .get(addr)
+            .copied()
+    }
+}
+
+/// PoC (Rotor): how the shreds of `slot` travel, and under Rotor the leader
+/// of the next leader window, who is sent every shred first.
+pub fn dissemination_for_slot(
+    alpenglow_enabled: bool,
+    leader_schedule_cache: &solana_ledger::leader_schedule_cache::LeaderScheduleCache,
+    working_bank: &Bank,
+    slot: Slot,
+) -> Dissemination {
+    if !alpenglow_enabled {
+        return Dissemination::Turbine;
+    }
+    let next_window = slot.saturating_add(solana_leader_schedule::NUM_CONSECUTIVE_LEADER_SLOTS.get() as Slot);
+    let next_leader = leader_schedule_cache
+        .slot_leader_at(next_window, Some(working_bank))
+        .map(|leader| leader.id);
+    Dissemination::Rotor { next_leader }
+}
+
+// PoC: Rotor, the block dissemination of Alpenglow (white paper 2.2).
+//
+// "For any given slice, the leader sends each shred directly to a
+// corresponding node selected as shred relay. We sample relays for every
+// slice. [...] Each relay then broadcasts its shred to all nodes that still
+// need it, i.e., all nodes except for the leader and itself, in decreasing
+// stake order. As a minor optimization, all shred relays send their shred to
+// the next leader first."
+//
+// A slice is an erasure batch here: 32 data and 32 coding shreds, any 32 of
+// which rebuild it (γ = 32, Γ = 64). The relays of a slice are sampled by
+// stake with the paper's partition sampling (section 6.1), from a seed every
+// node can compute. The leader takes part in the sampling like any other
+// validator; for a shred it is the relay of, it sends to everybody itself.
+impl<T> ClusterNodes<T> {
+    // The relay of the shred as an index into self.nodes. None if no node
+    // has stake, or there are more staked nodes than the sampling supports.
+    fn rotor_relay_index(&self, leader: &Pubkey, shred: &ShredId) -> Option<usize> {
+        let (slot, index, shred_type) = (shred.slot(), shred.index(), shred.shred_type());
+        // Shred indexes of both kinds run from the first index of their
+        // erasure batch, which is a multiple of the batch's data shreds.
+        let slice = index / DATA_SHREDS_PER_FEC_BLOCK as u32;
+        let position = index as usize % DATA_SHREDS_PER_FEC_BLOCK
+            + match shred_type {
+                ShredType::Data => 0,
+                ShredType::Code => DATA_SHREDS_PER_FEC_BLOCK,
+            };
+        let key = (slot, slice, *leader);
+        if let Some(relays) = self.rotor_relays.read().unwrap().get(&key) {
+            return Some(usize::from(relays[position]));
+        }
+        let seed = relays::slice_seed(slot, slice, &leader.to_bytes());
+        let relays = relays::sample_relays(&seed, &self.rotor_stakes)?;
+        self.rotor_relays.write().unwrap().put(key, relays);
+        Some(usize::from(relays[position]))
+    }
+
+    /// The relay of the shred under Rotor. None if there is no stake to
+    /// sample relays by, in which case Agave's tree is used.
+    pub fn rotor_relay(&self, leader: &Pubkey, shred: &ShredId) -> Option<Pubkey> {
+        let relay = self.rotor_relay_index(leader, shred)?;
+        Some(*self.nodes[relay].pubkey())
+    }
+
+    // Everybody a relay (this node) sends a shred to: all nodes except the
+    // leader and itself, the next leader first and then by decreasing stake,
+    // which is the order of self.nodes.
+    fn rotor_recipients<'a>(
+        &'a self,
+        leader: &'a Pubkey,
+        next_leader: Option<&'a Pubkey>,
+        socket_addr_space: &'a SocketAddrSpace,
+    ) -> impl Iterator<Item = (Pubkey, SocketAddr)> + 'a {
+        let next_leader = next_leader.filter(|node| *node != leader && *node != &self.pubkey);
+        let first = next_leader.and_then(|node| self.nodes.get(*self.index.get(node)?));
+        let rest = self.nodes.iter().filter(move |node| {
+            let pubkey = node.pubkey();
+            pubkey != leader && pubkey != &self.pubkey && Some(pubkey) != next_leader
+        });
+        first.into_iter().chain(rest).filter_map(move |node| {
+            let node = node.contact_info()?;
+            let addr = node.tvu(Protocol::UDP)?;
+            (!addr.is_ipv6() && socket_addr_space.check(&addr)).then_some((*node.pubkey(), addr))
+        })
+    }
+}
+
+impl ClusterNodes<BroadcastStage> {
+    /// Where the leader (this node) sends the shred under Rotor: to the
+    /// shred's relay, or to everybody when the leader is the relay itself.
+    /// None if there is no stake to sample relays by.
+    pub(crate) fn get_rotor_broadcast_peers(
+        &self,
+        shred: &ShredId,
+        next_leader: Option<&Pubkey>,
+        socket_addr_space: &SocketAddrSpace,
+    ) -> Option<Vec<(Pubkey, SocketAddr)>> {
+        let relay = &self.nodes[self.rotor_relay_index(&self.pubkey, shred)?];
+        if relay.pubkey() == &self.pubkey {
+            ROTOR_SHREDS_LEADER_WAS_RELAY.fetch_add(1, AtomicOrdering::Relaxed);
+            return Some(
+                self.rotor_recipients(&self.pubkey, next_leader, socket_addr_space)
+                    .collect(),
+            );
+        }
+        let peer = relay.contact_info().and_then(|node| {
+            let addr = node.tvu(Protocol::UDP)?;
+            (!addr.is_ipv6() && socket_addr_space.check(&addr)).then_some((*node.pubkey(), addr))
+        });
+        ROTOR_SHREDS_SENT_TO_RELAY.fetch_add(1, AtomicOrdering::Relaxed);
+        Some(peer.into_iter().collect())
+    }
+}
+
 impl ClusterNodes<RetransmitStage> {
+    /// Who this node passes the shred on to: under Rotor everybody if it is
+    /// the shred's relay and nobody otherwise.
+    pub fn get_dissemination_addrs(
+        &self,
+        slot_leader: &Pubkey,
+        shred: &ShredId,
+        dissemination: &Dissemination,
+        socket_addr_space: &SocketAddrSpace,
+    ) -> Result<(/*root_distance:*/ u8, Vec<SocketAddr>), Error> {
+        let turbine = || {
+            self.get_retransmit_addrs(slot_leader, shred, DATA_PLANE_FANOUT, socket_addr_space)
+        };
+        let Dissemination::Rotor { next_leader } = dissemination else {
+            return turbine();
+        };
+        if slot_leader == &self.pubkey {
+            return Err(Error::Loopback {
+                leader: *slot_leader,
+                shred: *shred,
+            });
+        }
+        let Some(relay) = self.rotor_relay_index(slot_leader, shred) else {
+            return turbine();
+        };
+        if self.nodes[relay].pubkey() != &self.pubkey {
+            return Ok((1, Vec::new()));
+        }
+        let addrs = self
+            .rotor_recipients(slot_leader, next_leader.as_ref(), socket_addr_space)
+            .map(|(_, addr)| addr)
+            .collect();
+        Ok((0, addrs))
+    }
+
     pub fn get_retransmit_addrs(
         &self,
         slot_leader: &Pubkey,
@@ -353,6 +556,11 @@ pub fn new_cluster_nodes<T: 'static>(
         .map(|(ix, node)| (*node.pubkey(), ix))
         .collect();
     let broadcast = TypeId::of::<T>() == TypeId::of::<BroadcastStage>();
+    let rotor_stakes = nodes
+        .iter()
+        .map(|node| node.stake)
+        .take_while(|stake| *stake > 0)
+        .collect();
     let stakes = nodes.iter().map(|node| node.stake);
     let mut weighted_shuffle = WeightedShuffle::new("cluster-nodes", stakes);
     if broadcast {
@@ -365,6 +573,9 @@ pub fn new_cluster_nodes<T: 'static>(
         weighted_shuffle,
         _phantom: PhantomData,
         use_cha_cha_8,
+        tvu_addr_index: OnceLock::new(),
+        rotor_stakes,
+        rotor_relays: RwLock::new(LruCache::new(ROTOR_RELAYS_CACHE_CAPACITY)),
     }
 }
 
@@ -908,6 +1119,198 @@ mod tests {
                 }
             }
         }
+    }
+
+    // A cluster of nodes that all know each other, each with its own
+    // address for shreds: every node's keypair and gossip entry.
+    fn rotor_test_cluster(stakes: &[u64]) -> (Vec<Arc<Keypair>>, Vec<GossipContactInfo>) {
+        let keypairs: Vec<_> = repeat_with(|| Arc::new(Keypair::new()))
+            .take(stakes.len())
+            .collect();
+        let nodes = keypairs
+            .iter()
+            .enumerate()
+            .map(|(k, keypair)| {
+                let mut node = GossipContactInfo::new_localhost(&keypair.pubkey(), timestamp());
+                let addr = SocketAddr::from(([10, 1, (k / 250) as u8, (k % 250) as u8 + 1], 8001));
+                node.set_tvu(Protocol::UDP, addr).unwrap();
+                node
+            })
+            .collect();
+        (keypairs, nodes)
+    }
+
+    fn rotor_cluster_info(keypair: &Arc<Keypair>, nodes: &[GossipContactInfo]) -> ClusterInfo {
+        let pubkey = keypair.pubkey();
+        let this_node = nodes.iter().find(|node| node.pubkey() == &pubkey).unwrap();
+        let cluster_info = ClusterInfo::new(
+            this_node.clone(),
+            keypair.clone(),
+            SocketAddrSpace::Unspecified,
+        );
+        {
+            let signer = Keypair::new();
+            let mut gossip_crds = cluster_info.gossip.crds.write().unwrap();
+            for node in nodes.iter().filter(|node| node.pubkey() != &pubkey) {
+                let node = CrdsValue::new(CrdsData::from(node), &signer);
+                gossip_crds
+                    .insert(node, timestamp(), GossipRoute::LocalMessage)
+                    .unwrap();
+            }
+        }
+        cluster_info
+    }
+
+    // White paper 2.2: the leader sends each shred to its relay, and the
+    // relay sends it to all nodes except the leader and itself, the next
+    // leader first and then by decreasing stake.
+    #[test]
+    fn test_rotor_relay_sends_to_everyone() {
+        const LEADER: usize = 0;
+        const NODE: usize = 1;
+        const NEXT_LEADER: usize = 7;
+        // 300 nodes, far more than the 200 children of a node in Agave's
+        // tree. The last 40 have no stake, like RPC nodes.
+        let mut stake_of: Vec<u64> = (0..300u64).map(|k| 1_000 + 37 * (k % 11)).collect();
+        stake_of[LEADER] = 30_000;
+        stake_of[NODE] = 60_000;
+        stake_of[260..].fill(0);
+        let (keypairs, nodes) = rotor_test_cluster(&stake_of);
+        let pubkeys: Vec<Pubkey> = keypairs.iter().map(|keypair| keypair.pubkey()).collect();
+        let mut stakes: HashMap<Pubkey, u64> = pubkeys
+            .iter()
+            .copied()
+            .zip(stake_of.iter().copied())
+            .filter(|(_, stake)| *stake > 0)
+            .collect();
+        // A staked validator that is not in gossip.
+        let absent = Pubkey::new_unique();
+        stakes.insert(absent, 20_000);
+        let stake = |pubkey: &Pubkey| stakes.get(pubkey).copied().unwrap_or_default();
+        let (leader, node, next_leader) = (pubkeys[LEADER], pubkeys[NODE], pubkeys[NEXT_LEADER]);
+        let space = SocketAddrSpace::Unspecified;
+        let rotor = Dissemination::Rotor {
+            next_leader: Some(next_leader),
+        };
+
+        let leader_view = ClusterNodes::<BroadcastStage>::new(
+            &rotor_cluster_info(&keypairs[LEADER], &nodes),
+            ClusterType::Development,
+            &stakes,
+            false,
+        );
+        let view = |k: usize| {
+            new_cluster_nodes::<RetransmitStage>(
+                &rotor_cluster_info(&keypairs[k], &nodes),
+                ClusterType::Development,
+                &stakes,
+                false,
+            )
+        };
+        let (node_view, other_view, unstaked_view) = (view(NODE), view(42), view(299));
+        let in_gossip = nodes.len();
+
+        let (mut as_relay, mut leader_as_relay, mut absent_relay) = (0, 0, 0);
+        let mut relays_of_slice = Vec::new();
+        for (slot, index, shred_type) in itertools::iproduct!(
+            [5u64, 6],
+            0..192u32,
+            [ShredType::Data, ShredType::Code]
+        ) {
+            let shred = ShredId::new(slot, index, shred_type);
+            // Every node, staked or not, names the same relay.
+            let relay = leader_view.rotor_relay(&leader, &shred).unwrap();
+            for view in [&node_view, &other_view, &unstaked_view] {
+                assert_eq!(view.rotor_relay(&leader, &shred), Some(relay));
+            }
+            assert!(stake(&relay) > 0);
+            if slot == 5 && index < 32 {
+                relays_of_slice.push(relay);
+            }
+
+            // The leader sends to the relay alone, unless it is the relay.
+            let peers = leader_view
+                .get_rotor_broadcast_peers(&shred, Some(&next_leader), &space)
+                .unwrap();
+            if relay == leader {
+                leader_as_relay += 1;
+                assert_eq!(peers.len(), in_gossip - 1);
+                assert_eq!(peers[0].0, next_leader);
+            } else if relay == absent {
+                absent_relay += 1;
+                assert!(peers.is_empty());
+            } else {
+                assert_eq!(peers.len(), 1);
+                assert_eq!(peers[0].0, relay);
+                assert_eq!(leader_view.node_at_tvu_addr(&peers[0].1), Some(relay));
+            }
+
+            // Only the relay passes the shred on, to everyone at once.
+            let (distance, addrs) = node_view
+                .get_dissemination_addrs(&leader, &shred, &rotor, &space)
+                .unwrap();
+            let (_, other_addrs) = other_view
+                .get_dissemination_addrs(&leader, &shred, &rotor, &space)
+                .unwrap();
+            assert_eq!(other_addrs.is_empty(), relay != pubkeys[42]);
+            if relay != node {
+                assert_eq!((distance, addrs.len()), (1, 0));
+                continue;
+            }
+            as_relay += 1;
+            assert_eq!(distance, 0);
+            let receivers: Vec<Pubkey> = addrs
+                .iter()
+                .map(|addr| node_view.node_at_tvu_addr(addr).unwrap())
+                .collect();
+            // All nodes but the leader and the relay, each once.
+            assert_eq!(receivers.len(), in_gossip - 2);
+            assert_eq!(receivers.iter().collect::<HashSet<_>>().len(), in_gossip - 2);
+            assert!(!receivers.contains(&leader) && !receivers.contains(&node));
+            // The next leader first, the others by decreasing stake, so
+            // nodes without stake come last.
+            assert_eq!(receivers[0], next_leader);
+            assert!(receivers[1..].windows(2).all(|pair| stake(&pair[0]) >= stake(&pair[1])));
+            assert_eq!(stake(&receivers[1]), 1_000 + 37 * 10);
+            assert_eq!(stake(receivers.last().unwrap()), 0);
+        }
+        // With about 14% and 7% of the stake both are relays for some shreds.
+        assert!(as_relay > 60 && leader_as_relay > 20 && absent_relay > 10);
+        // One slice has 64 shreds and 64 relay positions: partition sampling
+        // gives a node its share of them rounded down, or one more.
+        assert_eq!(relays_of_slice.len(), relays::RELAYS);
+        let held = relays_of_slice.iter().filter(|relay| **relay == node).count();
+        let certain = (stake(&node) * relays::RELAYS as u64 / stakes.values().sum::<u64>()) as usize;
+        assert!(certain >= 9 && (certain..=certain + 1).contains(&held), "{held}");
+
+        // The leader does not pass on its own shreds.
+        let shred = ShredId::new(5, 0, ShredType::Data);
+        let leader_view = view(LEADER);
+        assert!(matches!(
+            leader_view.get_dissemination_addrs(&leader, &shred, &rotor, &space),
+            Err(Error::Loopback { .. })
+        ));
+        // Without Alpenglow nothing changes: Agave's tree, at most 200 children.
+        let turbine = node_view
+            .get_dissemination_addrs(&leader, &shred, &Dissemination::Turbine, &space)
+            .unwrap();
+        let tree = node_view
+            .get_retransmit_addrs(&leader, &shred, DATA_PLANE_FANOUT, &space)
+            .unwrap();
+        assert_eq!(turbine, tree);
+        assert!(turbine.1.len() <= DATA_PLANE_FANOUT);
+        // Without a next leader, or when the relay is the next leader, the
+        // order is by stake alone.
+        let by_stake = node_view
+            .rotor_recipients(&leader, None, &space)
+            .map(|(pubkey, _)| stake(&pubkey))
+            .collect::<Vec<_>>();
+        assert_eq!(by_stake.len(), in_gossip - 2);
+        assert!(by_stake.windows(2).all(|pair| pair[0] >= pair[1]));
+        assert_eq!(
+            node_view.rotor_recipients(&leader, Some(&node), &space).count(),
+            in_gossip - 2
+        );
     }
 
     // Checks (1) computed retransmit children against expected children and

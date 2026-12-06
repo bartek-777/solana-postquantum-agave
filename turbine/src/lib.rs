@@ -7,6 +7,10 @@ pub mod broadcast_stage;
 
 pub mod cluster_nodes;
 
+pub mod fragment_auth;
+
+pub mod predominant_root;
+
 pub mod retransmit_stage;
 
 pub mod sigverify_shreds;

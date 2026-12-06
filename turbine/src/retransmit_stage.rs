@@ -5,7 +5,8 @@ use {
         XdpSender,
         addr_cache::AddrCache,
         cluster_nodes::{
-            ClusterNodes, ClusterNodesCache, DATA_PLANE_FANOUT, Error, MAX_NUM_TURBINE_HOPS,
+            ClusterNodes, ClusterNodesCache, Dissemination, Error, MAX_NUM_TURBINE_HOPS,
+            dissemination_for_slot,
         },
     },
     agave_votor::event::VotorEvent,
@@ -33,7 +34,7 @@ use {
         bank::{Bank, MAX_LEADER_SCHEDULE_STAKES},
         bank_forks::BankForks,
     },
-    solana_streamer::sendmmsg::{SendPktsError, multi_target_send},
+    solana_streamer::sendmmsg::{SendPktsError, batch_send, multi_target_send},
     solana_time_utils::timestamp,
     std::{
         borrow::Cow,
@@ -398,6 +399,8 @@ fn retransmit(context: &RetransmitContext, state: &mut RetransmitState) -> Resul
     );
     epoch_cache_update.stop();
     stats.epoch_cache_update += epoch_cache_update.as_us();
+    // PoC (white paper 2.2): under Alpenglow shreds travel by Rotor.
+    let alpenglow_enabled = context.notifiers.migration_status.is_alpenglow_enabled();
     // Lookup slot leader and cluster nodes for each slot.
     let cache: HashMap<Slot, _> = shred_buf
         .iter()
@@ -419,7 +422,13 @@ fn retransmit(context: &RetransmitContext, state: &mut RetransmitState) -> Resul
             };
             let cluster_nodes =
                 cluster_nodes_cache.get(slot, &root_bank, &working_bank, cluster_info);
-            Some((slot, (slot_leader.id, cluster_nodes)))
+            let dissemination = dissemination_for_slot(
+                alpenglow_enabled,
+                leader_schedule_cache,
+                &working_bank,
+                slot,
+            );
+            Some((slot, (slot_leader.id, cluster_nodes, dissemination)))
         })
         .collect();
     let socket_addr_space = cluster_info.socket_addr_space();
@@ -429,6 +438,11 @@ fn retransmit(context: &RetransmitContext, state: &mut RetransmitState) -> Resul
         entry.record(now, out);
         stats
     };
+    // PoC (white paper 5.3): under Alpenglow each child gets its own copy
+    // of a shred, with our MAC tag for that child.
+    let fragment_auth = alpenglow_enabled
+        .then(|| crate::fragment_auth::FragmentAuth::new(cluster_info.id()));
+    let fragment_auth = fragment_auth.as_ref();
     let retransmit_shred = |shred, socket, stats| {
         retransmit_shred(
             shred,
@@ -439,6 +453,7 @@ fn retransmit(context: &RetransmitContext, state: &mut RetransmitState) -> Resul
             socket_addr_space,
             socket,
             stats,
+            fragment_auth,
         )
     };
 
@@ -494,11 +509,12 @@ fn retransmit_shred(
     shred: shred::Payload,
     root_bank: &Bank,
     shred_deduper: &ShredDeduper,
-    cache: &HashMap<Slot, (/*leader:*/ Pubkey, Arc<ClusterNodes<RetransmitStage>>)>,
+    cache: &HashMap<Slot, (/*leader:*/ Pubkey, Arc<ClusterNodes<RetransmitStage>>, Dissemination)>,
     addr_cache: &AddrCache,
     socket_addr_space: &SocketAddrSpace,
     socket: RetransmitSocket<'_>,
     stats: &RetransmitStats,
+    fragment_auth: Option<&crate::fragment_auth::FragmentAuth>,
 ) -> Option<RetransmitShredOutput> {
     let key = shred::layout::get_shred_id(shred.as_ref())?;
     if key.slot() < root_bank.slot()
@@ -511,6 +527,14 @@ fn retransmit_shred(
     let (root_distance, addrs) =
         get_retransmit_addrs(&key, cache, addr_cache, socket_addr_space, stats)?;
     compute_turbine_peers.stop();
+    if let Some((_, _, Dissemination::Rotor { .. })) = cache.get(&key.slot()) {
+        let counter = if root_distance == 0 {
+            &crate::cluster_nodes::ROTOR_SHREDS_RELAYED
+        } else {
+            &crate::cluster_nodes::ROTOR_SHREDS_NOT_RELAYED
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
     stats
         .compute_turbine_peers_total
         .fetch_add(compute_turbine_peers.as_us(), Ordering::Relaxed);
@@ -519,7 +543,41 @@ fn retransmit_shred(
         .unwrap_or_default();
     let mut retransmit_time = Measure::start("retransmit_to");
     let num_addrs = addrs.len();
-    let num_nodes = match socket {
+    // Per-child copies carrying our MAC tag; children we have no key for
+    // (no authenticated channel yet) are left out.
+    let sealed: Option<Vec<(Vec<u8>, SocketAddr)>> = fragment_auth.map(|fragment_auth| {
+        let cluster_nodes = cache.get(&key.slot()).map(|(_, cluster_nodes, _)| cluster_nodes);
+        addrs
+            .iter()
+            .filter_map(|addr| {
+                let node = cluster_nodes?.node_at_tvu_addr(addr)?;
+                Some((fragment_auth.seal(shred.as_ref(), &node)?, *addr))
+            })
+            .collect()
+    });
+    let num_nodes = match (socket, sealed) {
+        (RetransmitSocket::Xdp(_), Some(_)) => {
+            // PoC limit: the XDP path shares one payload between all
+            // destinations, which a per-destination tag rules out.
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                error!("fragment authentication is not implemented for XDP retransmit; shreds are not forwarded")
+            });
+            0
+        }
+        (socket, Some(sealed)) => {
+            let socket = socket.get_socket();
+            match batch_send(socket, sealed.iter().map(|(shred, addr)| (shred, *addr))) {
+                Ok(num_sent) => num_sent,
+                Err(SendPktsError::IoError(ioerr)) => {
+                    error!(
+                        "retransmit_to batch_send error: {ioerr:?}, {num_addrs} destinations"
+                    );
+                    0
+                }
+            }
+        }
+        (socket, None) => match socket {
         RetransmitSocket::Xdp(sender) => {
             let mut sent = num_addrs;
             if num_addrs > 0
@@ -547,6 +605,7 @@ fn retransmit_shred(
                 }
             }
         }
+        },
     };
     retransmit_time.stop();
     stats
@@ -570,7 +629,7 @@ fn retransmit_shred(
 
 fn get_retransmit_addrs<'a>(
     shred: &ShredId,
-    cache: &HashMap<Slot, (/*leader:*/ Pubkey, Arc<ClusterNodes<RetransmitStage>>)>,
+    cache: &HashMap<Slot, (/*leader:*/ Pubkey, Arc<ClusterNodes<RetransmitStage>>, Dissemination)>,
     addr_cache: &'a AddrCache,
     socket_addr_space: &SocketAddrSpace,
     stats: &RetransmitStats,
@@ -579,9 +638,9 @@ fn get_retransmit_addrs<'a>(
         stats.addr_cache_hit.fetch_add(1, Ordering::Relaxed);
         return Some((root_distance, Cow::Borrowed(addrs)));
     }
-    let (slot_leader, cluster_nodes) = cache.get(&shred.slot())?;
+    let (slot_leader, cluster_nodes, dissemination) = cache.get(&shred.slot())?;
     let (root_distance, addrs) = cluster_nodes
-        .get_retransmit_addrs(slot_leader, shred, DATA_PLANE_FANOUT, socket_addr_space)
+        .get_dissemination_addrs(slot_leader, shred, dissemination, socket_addr_space)
         .inspect_err(|err| match err {
             Error::Loopback { .. } => {
                 stats.num_loopback_errs.fetch_add(1, Ordering::Relaxed);
@@ -607,9 +666,13 @@ fn cache_retransmit_addrs(
     if shreds.is_empty() {
         return false;
     }
-    let (working_bank, root_bank) = {
+    let (working_bank, root_bank, alpenglow_enabled) = {
         let bank_forks = bank_forks.read().unwrap();
-        (bank_forks.working_bank(), bank_forks.root_bank())
+        (
+            bank_forks.working_bank(),
+            bank_forks.root_bank(),
+            bank_forks.migration_status().is_alpenglow_enabled(),
+        )
     };
     let cache: HashMap<Slot, _> = shreds
         .iter()
@@ -620,7 +683,13 @@ fn cache_retransmit_addrs(
             let slot_leader = leader_schedule_cache.slot_leader_at(slot, Some(&working_bank))?;
             let cluster_nodes =
                 cluster_nodes_cache.get(slot, &root_bank, &working_bank, cluster_info);
-            Some((slot, (slot_leader.id, cluster_nodes)))
+            let dissemination = dissemination_for_slot(
+                alpenglow_enabled,
+                leader_schedule_cache,
+                &working_bank,
+                slot,
+            );
+            Some((slot, (slot_leader.id, cluster_nodes, dissemination)))
         })
         .collect();
     if cache.is_empty() {
@@ -628,9 +697,9 @@ fn cache_retransmit_addrs(
     }
     let socket_addr_space = cluster_info.socket_addr_space();
     let get_retransmit_addrs = |shred: ShredId| {
-        let (slot_leader, cluster_nodes) = cache.get(&shred.slot())?;
+        let (slot_leader, cluster_nodes, dissemination) = cache.get(&shred.slot())?;
         let (root_distance, addrs) = cluster_nodes
-            .get_retransmit_addrs(slot_leader, &shred, DATA_PLANE_FANOUT, socket_addr_space)
+            .get_dissemination_addrs(slot_leader, &shred, dissemination, socket_addr_space)
             .ok()?;
         Some((shred, (root_distance, Arc::from(addrs))))
     };
