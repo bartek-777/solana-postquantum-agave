@@ -3,12 +3,33 @@ use {
     solana_signer::Signer, std::net::SocketAddr, webpki::EndEntityCert,
 };
 
+/// PoC: marks a certificate whose signature field holds the identity its
+/// owner claims (see `new_dummy_x509_certificate`).
+const IDENTITY_CLAIM_MARKER: [u8; 32] = *b"agave-falcon-identity-claim-v1\0\0";
+
+/// The certificate a node presents in TLS handshakes.
+///
+/// PoC: a node's identity is the hash of a Falcon-512 public key, and the
+/// TLS library has no Falcon certificates. So for such a key pair the
+/// certificate is a throwaway: a fresh Ed25519 key that exists only to
+/// complete the handshake and carries no trust, plus, in the certificate's
+/// own (never checked) signature field, the identity the node claims. The
+/// claim is only a claim; a peer that cares who it is talking to asks for
+/// the Falcon proof bound to the session (`ChannelIdentity`).
 pub fn new_dummy_x509_certificate(
     keypair: &Keypair,
 ) -> (
     rustls::pki_types::CertificateDer<'static>,
     rustls::pki_types::PrivateKeyDer<'static>,
 ) {
+    let claim = keypair.is_falcon().then(|| keypair.pubkey());
+    let throwaway;
+    let keypair = if claim.is_some() {
+        throwaway = Keypair::new();
+        &throwaway
+    } else {
+        keypair
+    };
     // Unfortunately, rustls does not accept a "raw" Ed25519 key.
     // We have to convert it to DER and pass it to the library.
 
@@ -107,6 +128,12 @@ pub fn new_dummy_x509_certificate(
         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     ]);
+    if let Some(claim) = claim {
+        // The last 64 bytes are the certificate's signature.
+        let signature = cert_der.len() - 64;
+        cert_der[signature..signature + 32].copy_from_slice(claim.as_ref());
+        cert_der[signature + 32..].copy_from_slice(&IDENTITY_CLAIM_MARKER);
+    }
 
     (
         rustls::pki_types::CertificateDer::from(cert_der),
@@ -138,6 +165,16 @@ pub fn get_pubkey_from_tls_certificate(der_cert: &CertificateDer) -> Option<Pubk
     // actual output. Any other key algorithm fails the prefix match and yields
     // `None`, which is the correct answer for a non-Solana identity.
     let cert = EndEntityCert::try_from(der_cert).ok()?;
+    // PoC: a node of this fork names the identity it claims in the
+    // certificate's signature field; the key in the certificate is a
+    // throwaway. Nothing here authenticates the claim.
+    if let Some(claim) = der_cert
+        .as_ref()
+        .strip_suffix(&IDENTITY_CLAIM_MARKER)
+        .and_then(|rest| rest.last_chunk::<32>())
+    {
+        return Some(Pubkey::new_from_array(*claim));
+    }
     let spki = cert.subject_public_key_info();
     let key = spki.as_ref().strip_prefix(&ED25519_SPKI_PREFIX)?;
     Pubkey::try_from(key).ok()
@@ -191,6 +228,26 @@ mod tests {
         } else {
             panic!("Failed to get certificate pubkey");
         }
+    }
+
+    #[test]
+    fn test_falcon_identity_certificate_is_a_throwaway_with_a_claim() {
+        let keypair = Keypair::new_falcon();
+        let (cert, _) = new_dummy_x509_certificate(&keypair);
+        // The peer reads the claimed identity ...
+        assert_eq!(get_pubkey_from_tls_certificate(&cert), Some(keypair.pubkey()));
+        // ... and the key in the certificate has nothing to do with it: it
+        // differs every time.
+        let parsed = EndEntityCert::try_from(&cert).unwrap();
+        let handshake_key = parsed.subject_public_key_info().as_ref()[12..].to_vec();
+        assert_ne!(handshake_key, keypair.pubkey().as_ref());
+        let (again, _) = new_dummy_x509_certificate(&keypair);
+        let parsed = EndEntityCert::try_from(&again).unwrap();
+        assert_ne!(handshake_key, parsed.subject_public_key_info().as_ref()[12..].to_vec());
+        assert_eq!(get_pubkey_from_tls_certificate(&again), Some(keypair.pubkey()));
+        // Same size as upstream's certificate.
+        let (legacy, _) = new_dummy_x509_certificate(&Keypair::new());
+        assert_eq!(cert.as_ref().len(), legacy.as_ref().len());
     }
 
     #[test]

@@ -311,6 +311,8 @@ protosol = "=15.0.0"
 qualifier_attr = { version = "0.2.2", default-features = false }
 quinn = { package = "anza-quinn", version = "=0.11.12-agave4.4.2" }
 quinn-proto = { package = "anza-quinn-proto", version = "=0.11.18-agave4.4.2" }
+# PoC (white paper 5.7): ML-KEM-768 key exchange for channels between nodes.
+ml-kem = "0.3.4"
 rand = "0.9.4"
 rand_chacha = "0.9.0"
 rayon = "1.12.0"

@@ -51,6 +51,7 @@ use {
 };
 
 /// The no-op built-in program whose instruction data carries the witness.
+pub mod channel;
 
 pub mod witness_program {
     solana_pubkey::declare_id!("PqWitness1111111111111111111111111111111111");

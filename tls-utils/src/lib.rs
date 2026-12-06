@@ -5,8 +5,13 @@
 mod config;
 pub use config::*;
 
+mod channel_identity;
+pub use channel_identity::*;
+
 mod crypto_provider;
 pub use crypto_provider::*;
+
+pub mod mlkem;
 
 mod tls_certificates;
 pub use tls_certificates::*;

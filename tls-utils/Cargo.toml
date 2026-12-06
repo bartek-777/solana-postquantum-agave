@@ -19,6 +19,8 @@ rustdoc-args = ["--cfg=docsrs"]
 agave-unstable-api = []
 
 [dependencies]
+agave-pq-auth = { workspace = true, features = ["sign"] }
+ml-kem = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true, features = ["ring"] }
 rustls-webpki = { workspace = true }
