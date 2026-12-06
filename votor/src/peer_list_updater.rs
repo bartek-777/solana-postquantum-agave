@@ -25,6 +25,12 @@ const PEER_LIST_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+
+/// PoC: how many non-voting nodes a validator shares its votes with. Every
+/// receiver costs one connection and a validator's full vote traffic, so the
+/// number is bounded; which nodes are picked (lowest identities) is arbitrary.
+pub const MAX_NON_VOTING_VOTE_RECEIVERS: usize = 64;
+
 /// Builds and publishes the votor datagram endpoint's peer_list: the set of
 /// staked validators (merged across an epoch boundary) paired with each peer's
 /// votor server sockets from gossip. The transport endpoint uses it to filter
@@ -122,6 +128,29 @@ impl PeerListUpdater {
 
         let push_enabled =
             peers.contains(my_identity) && !self.migration_status.is_pre_feature_activation();
+        // PoC (white paper 5.7): there are no certificates, so a node
+        // without stake (an RPC node, say) can only learn that a block is
+        // final from the votes themselves: the paper has validators share
+        // "the necessary ... votes with them". A validator therefore also
+        // pushes its votes, approvals and key pieces to non-voting nodes it
+        // sees in gossip. Such a node holds the validators' keys like any
+        // other and forms its certificates locally.
+        if push_enabled {
+            let mut observers: Vec<Pubkey> = cluster_info
+                .gossip_peers()
+                .into_iter()
+                .filter(|node| {
+                    !peers.contains(node.pubkey())
+                        && node
+                            .alpenglow()
+                            .is_some_and(|addr| cluster_info.socket_addr_space().check(&addr))
+                })
+                .map(|node| *node.pubkey())
+                .collect();
+            observers.sort_unstable();
+            observers.truncate(MAX_NON_VOTING_VOTE_RECEIVERS);
+            peers.extend(observers);
+        }
         let overrides = self.peer_overrides.load();
         let mut new_peers: HashMap<_, _> = cluster_info
             .query_contact_infos(peers.iter().chain(overrides.keys()), |node| {

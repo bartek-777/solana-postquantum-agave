@@ -4,9 +4,14 @@ use {
         METRICS_INTERVAL, PeerListReceiver, close_codes,
         endpoint::KeyUpdateListener,
         error::Error,
+        fragment_keys::{
+            FRAGMENT_KEY_EXPORTER_LABEL, FragmentKey, FragmentKeys, fragment_keys_for,
+        },
         stats::{self, ClientStats, record_client_error},
         transport::new_client_config,
     },
+    agave_pq_auth::channel,
+    solana_tls_utils::ChannelIdentity as ChannelKey,
     bytes::Bytes,
     log::{debug, error, info, warn},
     quinn::{Connection, Endpoint, SendDatagramError},
@@ -51,7 +56,7 @@ pub(crate) enum PeerState {
 
 /// `Ok` carries the peer and its newly established connection; `Err` carries
 /// the peer we tried (and failed) to connect to.
-type HandshakeOutcome = Result<(Pubkey, Connection), Pubkey>;
+type HandshakeOutcome = Result<(Pubkey, Connection, FragmentKey), Pubkey>;
 
 /// Enforce the send-only contract of an outbound connection.
 async fn reject_reverse_datagrams(peer: Pubkey, connection: Connection) {
@@ -64,6 +69,8 @@ async fn reject_reverse_datagrams(peer: Pubkey, connection: Connection) {
 /// Open and authenticate a new connection to `peer` at `addr`.
 async fn connect(
     endpoint: Endpoint,
+    local_pubkey: Pubkey,
+    channel_key: Arc<ChannelKey>,
     peer: Pubkey,
     addr: SocketAddr,
     stats: Arc<ClientStats>,
@@ -76,10 +83,33 @@ async fn connect(
             close_codes::INVALID_IDENTITY.close(&connection);
             return Err(Error::InvalidIdentity(addr));
         }
-        Ok(connection)
+        // PoC (white paper 5.7): prove who we are with our identity key
+        // (Falcon-512), over a value only this TLS session has. The peer
+        // checks that the key hashes to our identity before it reads any of
+        // our datagrams.
+        let mut binding = [0u8; channel::BINDING_LEN];
+        connection
+            .export_keying_material(&mut binding, channel::EXPORTER_LABEL, b"")
+            .map_err(|_| Error::InvalidIdentity(addr))?;
+        debug_assert_eq!(channel_key.node(), local_pubkey);
+        let proof = channel_key
+            .prove(&binding)
+            .ok_or(Error::InvalidIdentity(addr))?;
+        let mut stream = connection.open_uni().await?;
+        stream
+            .write_all(&proof)
+            .await
+            .map_err(|_| Error::InvalidIdentity(addr))?;
+        let _ = stream.finish();
+        // The key for block fragments we send this peer; see `fragment_keys`.
+        let mut fragment_key = FragmentKey::default();
+        connection
+            .export_keying_material(&mut fragment_key, FRAGMENT_KEY_EXPORTER_LABEL, b"")
+            .map_err(|_| Error::InvalidIdentity(addr))?;
+        Ok((connection, fragment_key))
     };
     match timeout(HANDSHAKE_TIMEOUT, attempt).await {
-        Ok(Ok(connection)) => Ok((peer, connection)),
+        Ok(Ok((connection, fragment_key))) => Ok((peer, connection, fragment_key)),
         Ok(Err(e)) => {
             warn!("Connection attempt to ({peer}, {addr}) failed: {e:?}");
             record_client_error(&e, &stats);
@@ -98,6 +128,10 @@ async fn connect(
 pub(crate) struct OutboundLoop {
     endpoint: Endpoint,
     local_pubkey: Pubkey,
+    /// Our post-quantum channel key; see `agave_pq_auth::channel`.
+    channel_key: Arc<ChannelKey>,
+    /// Where the fragment keys of our connections are published.
+    fragment_keys: Arc<FragmentKeys>,
     /// Channel for outbound messages to be broadcast
     egress_receiver: mpsc::Receiver<Bytes>,
     key_updates: KeyUpdateListener,
@@ -112,10 +146,17 @@ pub(crate) struct OutboundLoop {
     max_datagrams_per_second_per_peer: usize,
 }
 
+impl Drop for OutboundLoop {
+    fn drop(&mut self) {
+        self.fragment_keys.clear_send_keys();
+    }
+}
+
 impl OutboundLoop {
     pub(crate) fn new(
         endpoint: Endpoint,
         local_pubkey: Pubkey,
+        channel_key: ChannelKey,
         egress_receiver: mpsc::Receiver<Bytes>,
         key_updates: KeyUpdateListener,
         peer_list_receiver: PeerListReceiver,
@@ -125,6 +166,8 @@ impl OutboundLoop {
         Self {
             endpoint,
             local_pubkey,
+            channel_key: Arc::new(channel_key),
+            fragment_keys: fragment_keys_for(&local_pubkey),
             egress_receiver,
             key_updates,
             peer_list_receiver,
@@ -217,6 +260,9 @@ impl OutboundLoop {
     fn apply_identity_change(&mut self, new_keypair: Keypair) {
         let client_config = new_client_config(&new_keypair, self.max_datagrams_per_second_per_peer);
         self.local_pubkey = new_keypair.pubkey();
+        self.channel_key = Arc::new(crate::transport::derive_channel_key(&new_keypair));
+        self.fragment_keys.clear_send_keys();
+        self.fragment_keys = fragment_keys_for(&self.local_pubkey);
         self.endpoint.set_default_client_config(client_config);
         // Dropping the JoinSet aborts every in-flight handshake. We do not
         // want them as they began under the old identity.
@@ -255,10 +301,12 @@ impl OutboundLoop {
 
         // 1. Close connections for departed peers.
         let mut closed_not_in_peer_list = 0u64;
+        let fragment_keys = self.fragment_keys.clone();
         self.peer_state.retain(|peer, state| {
             if push_enabled && peer_list.peers.contains_key(peer) {
                 return true;
             }
+            fragment_keys.remove_send_key(peer);
             match state {
                 PeerState::Established { connection, .. } => {
                     info!("OutboundLoop: closing connection to {peer}: no longer desired.");
@@ -327,6 +375,8 @@ impl OutboundLoop {
                 info!("OutboundLoop: initiating connection to {peer} ({addr})");
                 self.in_flight_handshakes.spawn(connect(
                     self.endpoint.clone(),
+                    self.local_pubkey,
+                    self.channel_key.clone(),
                     *peer,
                     *addr,
                     self.stats.clone(),
@@ -370,6 +420,7 @@ impl OutboundLoop {
         self.stats.datagrams_sent.fetch_add(sent, Ordering::Relaxed);
         for peer in dead_peers {
             self.peer_state.remove(&peer);
+            self.fragment_keys.remove_send_key(&peer);
         }
     }
 
@@ -378,7 +429,8 @@ impl OutboundLoop {
         // Peer state is always `Connecting` here: one handshake per peer, reconcile
         // leaves `Connecting` entries in place, and identity rotation resets the JoinSet.
         match outcome {
-            Ok((peer, connection)) => {
+            Ok((peer, connection, fragment_key)) => {
+                self.fragment_keys.set_send_key(peer, fragment_key);
                 let target_address = connection.remote_address();
                 let reverse_datagram_reader = connection.clone();
                 let previous = self.peer_state.insert(
@@ -423,7 +475,7 @@ mod tests {
     /// state, we must correctly terminate the handshake and leave things in a clean state.
     #[tokio::test]
     async fn identity_change_drops_handshakes() {
-        let old_kp = Keypair::new();
+        let old_kp = Keypair::new_falcon();
         let old_pubkey = old_kp.pubkey();
         let port = unique_port_range_for_tests(1).next().unwrap();
         let mut endpoint = Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
@@ -431,7 +483,7 @@ mod tests {
         endpoint.set_default_client_config(new_client_config(&old_kp, 50));
 
         let (_egress_tx, egress_rx) = mpsc::channel(1);
-        let (_identity_tx, identity_rx) = watch::channel(Keypair::new());
+        let (_identity_tx, identity_rx) = watch::channel(Keypair::new_falcon());
         let (ack, _acks) = crossbeam_channel::unbounded();
         let (_peer_list_tx, peer_list_rx) = watch::channel(Arc::new(PeerList {
             peers: HashMap::default(),
@@ -441,6 +493,7 @@ mod tests {
         let mut outbound = OutboundLoop::new(
             endpoint,
             old_pubkey,
+            ChannelKey::derive(&Keypair::new_falcon()),
             egress_rx,
             KeyUpdateListener {
                 receiver: identity_rx,
@@ -452,7 +505,7 @@ mod tests {
         );
 
         // Add a fake peer whose handshake is not finished at the moment of id change.
-        let stuck_peer = Keypair::new().pubkey();
+        let stuck_peer = Keypair::new_falcon().pubkey();
         outbound
             .peer_state
             .insert(stuck_peer, PeerState::Connecting);
@@ -465,7 +518,7 @@ mod tests {
             unreachable!("This future should never resolve");
         });
 
-        let new_kp = Keypair::new();
+        let new_kp = Keypair::new_falcon();
         let new_pubkey = new_kp.pubkey();
         outbound.apply_identity_change(new_kp);
         assert!(
@@ -501,7 +554,7 @@ mod tests {
         const MAX_DATAGRAMS_PER_SECOND: usize = 50;
         let mut ports = unique_port_range_for_tests(2);
 
-        let server_keypair = Keypair::new();
+        let server_keypair = Keypair::new_falcon();
         let server = Endpoint::server(
             new_server_config(&server_keypair, MAX_DATAGRAMS_PER_SECOND, 1),
             SocketAddr::from((Ipv4Addr::LOCALHOST, ports.next().unwrap())),
@@ -509,7 +562,7 @@ mod tests {
         .expect("bind server endpoint");
         let server_addr = server.local_addr().unwrap();
 
-        let client_keypair = Keypair::new();
+        let client_keypair = Keypair::new_falcon();
         let mut client = Endpoint::client(SocketAddr::from((
             Ipv4Addr::LOCALHOST,
             ports.next().unwrap(),

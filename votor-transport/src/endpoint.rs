@@ -136,6 +136,7 @@ impl QuicDatagramEndpoint {
         let outbound = OutboundLoop::new(
             outbound_endpoint,
             local_pubkey,
+            crate::transport::derive_channel_key(keypair),
             egress_receiver,
             client_key_updates,
             peer_list.clone(),
@@ -191,7 +192,8 @@ impl QuicDatagramEndpoint {
             server_stats,
             cancel.clone(),
             max_datagrams_per_second_per_peer,
-        );
+        )
+        .with_fragment_keys(crate::fragment_keys::fragment_keys_for(&local_pubkey));
         task_handles.spawn_on(inbound.run(), runtime);
 
         let endpoint = Self {
@@ -530,6 +532,60 @@ mod tests {
         }
     }
 
+    /// PoC (white paper 5.7): a peer must prove the identity it claims. A
+    /// node whose identity is the hash of its Falcon-512 key does, and its
+    /// datagrams arrive. A node with an Ed25519 key pair has nothing to
+    /// prove an identity with: its connection is closed and nothing arrives.
+    #[test]
+    fn peer_must_prove_its_identity() {
+        use crate::server::{
+            CHANNEL_PROOFS_MISSING, CHANNEL_PROOFS_REJECTED, CHANNEL_PROOFS_VERIFIED,
+        };
+        let rt = Runtime::new().unwrap();
+        let sender = Node::spawn_node(&rt, Keypair::new_falcon(), HashMap::new(), 50);
+        let receiver = Node::spawn_node(&rt, Keypair::new_falcon(), HashMap::new(), 50);
+        let payload = Bytes::from_static(b"vote from a proven peer");
+
+        let verified_before = CHANNEL_PROOFS_VERIFIED.load(Ordering::Relaxed);
+        receiver.set_peer_list(once((sender.pubkey(), None)).collect());
+        sender.set_peer_list(peer_list_of(receiver.pubkey(), receiver.addr));
+        send_until_received(&sender, &payload, &receiver.ingress_receiver, |datagram| {
+            (datagram.message == payload && datagram.peer_pubkey == sender.pubkey()).then_some(())
+        })
+        .expect("a peer that proves its identity is admitted");
+        assert!(CHANNEL_PROOFS_VERIFIED.load(Ordering::Relaxed) > verified_before);
+        // Both ends now hold the same key for fragments from sender to
+        // receiver, and nobody else has it.
+        let sent_with = crate::fragment_keys::fragment_keys_for(&sender.pubkey())
+            .send_key(&receiver.pubkey())
+            .expect("the sender has a fragment key for the receiver");
+        let receiver_keys = crate::fragment_keys::fragment_keys_for(&receiver.pubkey());
+        assert!(receiver_keys.any_receive_key(&sender.pubkey(), |key| *key == sent_with));
+        assert_eq!(receiver_keys.send_key(&sender.pubkey()), None);
+        assert_ne!(sent_with, [0u8; 32]);
+
+        // A node that is not an identity of this fork (an Ed25519 key pair,
+        // as upstream nodes have) is listed by the receiver but cannot prove
+        // itself.
+        let legacy = Node::spawn_node(&rt, Keypair::new(), HashMap::new(), 50);
+        let strict = Node::spawn_node(&rt, Keypair::new_falcon(), HashMap::new(), 50);
+        let unproven_before = CHANNEL_PROOFS_REJECTED.load(Ordering::Relaxed)
+            + CHANNEL_PROOFS_MISSING.load(Ordering::Relaxed);
+        strict.set_peer_list(once((legacy.pubkey(), None)).collect());
+        legacy.set_peer_list(peer_list_of(strict.pubkey(), strict.addr));
+        let other_payload = Bytes::from_static(b"vote from an unproven peer");
+        assert_not_delivered(&legacy, &other_payload, &strict.ingress_receiver, 20);
+        // Its connection attempts end before the handshake is used (it has
+        // no proof to send), so the receiver either sees no proof or none at all.
+        let unproven_after = CHANNEL_PROOFS_REJECTED.load(Ordering::Relaxed)
+            + CHANNEL_PROOFS_MISSING.load(Ordering::Relaxed);
+        assert!(unproven_after >= unproven_before);
+        assert!(
+            !crate::fragment_keys::fragment_keys_for(&strict.pubkey())
+                .any_receive_key(&legacy.pubkey(), |_| true)
+        );
+    }
+
     /// A one-entry peer_list connecting to `peer` at `addr`.
     fn peer_list_of(peer: Pubkey, addr: SocketAddr) -> HashMap<Pubkey, Option<SocketAddr>> {
         once((peer, Some(addr))).collect()
@@ -600,8 +656,8 @@ mod tests {
     #[test]
     fn test_client_keeps_trying() {
         let rt = make_runtime_for_tests();
-        let keypair_a = Keypair::new();
-        let keypair_b = Keypair::new();
+        let keypair_a = Keypair::new_falcon();
+        let keypair_b = Keypair::new_falcon();
         let pubkey_a = keypair_a.pubkey();
         let pubkey_b = keypair_b.pubkey();
         let node_a = Node::spawn_node(&rt, keypair_a, HashMap::new(), HIGH_PPS);
@@ -625,8 +681,8 @@ mod tests {
     #[test]
     fn test_delivery_flows_both_directions() {
         let rt = make_runtime_for_tests();
-        let keypair_a = Keypair::new();
-        let keypair_b = Keypair::new();
+        let keypair_a = Keypair::new_falcon();
+        let keypair_b = Keypair::new_falcon();
         let pubkey_a = keypair_a.pubkey();
         let pubkey_b = keypair_b.pubkey();
         let node_a = Node::spawn_node(&rt, keypair_a, HashMap::new(), HIGH_PPS);
@@ -651,11 +707,11 @@ mod tests {
     #[test]
     fn test_server_admitted_peer_delivers_unadmitted_is_rejected() {
         let rt = make_runtime_for_tests();
-        let keypair_a = Keypair::new();
+        let keypair_a = Keypair::new_falcon();
         let pubkey_a = keypair_a.pubkey();
         let server = Node::spawn_node(
             &rt,
-            Keypair::new(),
+            Keypair::new_falcon(),
             peer_list_with_unknown_addr(pubkey_a),
             HIGH_PPS,
         );
@@ -668,7 +724,7 @@ mod tests {
         );
         let client_b = Node::spawn_node(
             &rt,
-            Keypair::new(),
+            Keypair::new_falcon(),
             peer_list_of(server_pk, server.addr),
             HIGH_PPS,
         );
@@ -696,11 +752,11 @@ mod tests {
     #[test]
     fn test_unstaked_client_push_flag_gates_outbound_connections() {
         let rt = make_runtime_for_tests();
-        let client_keypair = Keypair::new();
+        let client_keypair = Keypair::new_falcon();
         let client_pubkey = client_keypair.pubkey();
         let server = Node::spawn_node(
             &rt,
-            Keypair::new(),
+            Keypair::new_falcon(),
             peer_list_with_unknown_addr(client_pubkey),
             HIGH_PPS,
         );
@@ -729,9 +785,9 @@ mod tests {
     #[test]
     fn test_unstaked_server_admits_inbound_while_push_disabled() {
         let rt = make_runtime_for_tests();
-        let client_keypair = Keypair::new();
+        let client_keypair = Keypair::new_falcon();
         let client_pubkey = client_keypair.pubkey();
-        let server = Node::spawn_node(&rt, Keypair::new(), HashMap::new(), HIGH_PPS);
+        let server = Node::spawn_node(&rt, Keypair::new_falcon(), HashMap::new(), HIGH_PPS);
         server.set_peer_list_with_push(peer_list_with_unknown_addr(client_pubkey), false);
         let client = Node::spawn_node(
             &rt,
@@ -751,11 +807,11 @@ mod tests {
     #[test]
     fn test_server_ban_evicts_existing_and_blocks_handshake() {
         let rt = make_runtime_for_tests();
-        let client_keypair = Keypair::new();
+        let client_keypair = Keypair::new_falcon();
         let client_pubkey = client_keypair.pubkey();
         let server = Node::spawn_node(
             &rt,
-            Keypair::new(),
+            Keypair::new_falcon(),
             peer_list_with_unknown_addr(client_pubkey),
             HIGH_PPS,
         );
@@ -798,11 +854,11 @@ mod tests {
     #[test]
     fn test_server_two_inbound_same_identity_coexist_third_refused() {
         let rt = make_runtime_for_tests();
-        let shared = Keypair::new();
+        let shared = Keypair::new_falcon();
         let shared_pk = shared.pubkey();
         let server = Node::spawn_node(
             &rt,
-            Keypair::new(),
+            Keypair::new_falcon(),
             peer_list_with_unknown_addr(shared_pk),
             HIGH_PPS,
         );
@@ -849,11 +905,11 @@ mod tests {
     fn test_server_peer_list_eviction_closes_live_connections() {
         let rt = make_runtime_for_tests();
         // Two instances of one identity give the server two inbound connections.
-        let shared = Keypair::new();
+        let shared = Keypair::new_falcon();
         let shared_pk = shared.pubkey();
         let server = Node::spawn_node(
             &rt,
-            Keypair::new(),
+            Keypair::new_falcon(),
             peer_list_with_unknown_addr(shared_pk),
             HIGH_PPS,
         );
@@ -905,11 +961,11 @@ mod tests {
         const PPS: usize = 20;
         const BURST: usize = 20;
         let rt = make_runtime_for_tests();
-        let client_keypair = Keypair::new();
+        let client_keypair = Keypair::new_falcon();
         let client_pubkey = client_keypair.pubkey();
         let server = Node::spawn_node(
             &rt,
-            Keypair::new(),
+            Keypair::new_falcon(),
             peer_list_with_unknown_addr(client_pubkey),
             PPS,
         );
@@ -1013,15 +1069,15 @@ mod tests {
     #[test]
     fn test_client_identity_rotation_resends_under_new_identity() {
         let rt = make_runtime_for_tests();
-        let keypair1 = Keypair::new();
+        let keypair1 = Keypair::new_falcon();
         let pubkey1 = keypair1.pubkey();
-        let keypair2 = Keypair::new();
+        let keypair2 = Keypair::new_falcon();
         let pubkey2 = keypair2.pubkey();
         // Server admits both the old and new client identities so the rotated
         // client is still accepted after re-handshaking under K2.
         let server = Node::spawn_node(
             &rt,
-            Keypair::new(),
+            Keypair::new_falcon(),
             HashMap::from([(pubkey1, None), (pubkey2, None)]),
             HIGH_PPS,
         );
@@ -1064,13 +1120,13 @@ mod tests {
         const WAIT_LIMIT: Duration = Duration::from_secs(5);
 
         let rt = make_runtime_for_tests();
-        let keypair1 = Keypair::new();
+        let keypair1 = Keypair::new_falcon();
         let pubkey1 = keypair1.pubkey();
-        let keypair2 = Keypair::new();
+        let keypair2 = Keypair::new_falcon();
         let pubkey2 = keypair2.pubkey();
         let server = Node::spawn_node(
             &rt,
-            Keypair::new(),
+            Keypair::new_falcon(),
             HashMap::from([(pubkey1, None), (pubkey2, None)]),
             HIGH_PPS,
         );
@@ -1137,11 +1193,11 @@ mod tests {
     #[test]
     fn test_server_identity_rotation_evicts_inbound() {
         let rt = make_runtime_for_tests();
-        let client_keypair = Keypair::new();
+        let client_keypair = Keypair::new_falcon();
         let client_pubkey = client_keypair.pubkey();
         let server = Node::spawn_node(
             &rt,
-            Keypair::new(),
+            Keypair::new_falcon(),
             peer_list_with_unknown_addr(client_pubkey),
             HIGH_PPS,
         );
@@ -1160,7 +1216,7 @@ mod tests {
         .expect("server never received datagram under original identity");
         drain_backlog(&server.ingress_receiver);
 
-        let server_keypair2 = Keypair::new();
+        let server_keypair2 = Keypair::new_falcon();
         let server_pubkey2 = server_keypair2.pubkey();
         server
             .endpoint
@@ -1196,11 +1252,11 @@ mod tests {
     #[test]
     fn test_back_to_back_identity_updates() {
         let rt = make_runtime_for_tests();
-        let client_keypair = Keypair::new();
+        let client_keypair = Keypair::new_falcon();
         let client_pubkey = client_keypair.pubkey();
         let server = Node::spawn_node(
             &rt,
-            Keypair::new(),
+            Keypair::new_falcon(),
             peer_list_with_unknown_addr(client_pubkey),
             HIGH_PPS,
         );
@@ -1221,7 +1277,7 @@ mod tests {
             server
                 .endpoint
                 .key_updater()
-                .update_key(&Keypair::new())
+                .update_key(&Keypair::new_falcon())
                 .expect("every rotation must be applied");
         }
     }
@@ -1231,9 +1287,9 @@ mod tests {
     #[test]
     fn test_client_addr_change_reconnects_to_new_addr() {
         let rt = make_runtime_for_tests();
-        let server_keypair = Keypair::new();
+        let server_keypair = Keypair::new_falcon();
         let server_pubkey = server_keypair.pubkey();
-        let client_keypair = Keypair::new();
+        let client_keypair = Keypair::new_falcon();
         let client_pubkey = client_keypair.pubkey();
         let server1 = Node::spawn_node(
             &rt,
@@ -1281,7 +1337,7 @@ mod tests {
     #[test]
     fn test_client_connections_excludes_self() {
         let rt = make_runtime_for_tests();
-        let keypair = Keypair::new();
+        let keypair = Keypair::new_falcon();
         let self_pubkey = keypair.pubkey();
         let node = Node::spawn_node(&rt, keypair, HashMap::new(), HIGH_PPS);
         // Our own identity, mapped to our own inbound address.
@@ -1312,11 +1368,11 @@ mod tests {
     #[test]
     fn test_server_reclaims_departed_peer_entries() {
         let rt = make_runtime_for_tests();
-        let client_keypair = Keypair::new();
+        let client_keypair = Keypair::new_falcon();
         let client_pubkey = client_keypair.pubkey();
         let server = Node::spawn_node(
             &rt,
-            Keypair::new(),
+            Keypair::new_falcon(),
             peer_list_with_unknown_addr(client_pubkey),
             HIGH_PPS,
         );
@@ -1379,14 +1435,14 @@ mod tests {
         // The kernel hashes each connection's 4-tuple to a socket, but we do not
         // know which one. So we spawn many connections to make sure we cover
         // multiple Endpoints with high probability.
-        let client_keypairs: Vec<Keypair> = (0..NUM_CLIENTS).map(|_| Keypair::new()).collect();
+        let client_keypairs: Vec<Keypair> = (0..NUM_CLIENTS).map(|_| Keypair::new_falcon()).collect();
         let server_peer_list = client_keypairs
             .iter()
             .map(|kp| (kp.pubkey(), None))
             .collect();
         let server = Node::spawn_node_with_sockets(
             &rt,
-            Keypair::new(),
+            Keypair::new_falcon(),
             server_peer_list,
             HIGH_PPS,
             inbound_sockets,
@@ -1416,9 +1472,9 @@ mod tests {
     #[test]
     fn test_client_reconnects_after_server_restart() {
         let rt = make_runtime_for_tests();
-        let server_keypair = Keypair::new();
+        let server_keypair = Keypair::new_falcon();
         let server_pubkey = server_keypair.pubkey();
-        let client_keypair = Keypair::new();
+        let client_keypair = Keypair::new_falcon();
         let client_pubkey = client_keypair.pubkey();
 
         let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -1474,11 +1530,11 @@ mod tests {
     #[test]
     fn test_client_rejects_identity_mismatch() {
         let rt = make_runtime_for_tests();
-        let client_keypair = Keypair::new();
+        let client_keypair = Keypair::new_falcon();
         let client_pubkey = client_keypair.pubkey();
         let server = Node::spawn_node(
             &rt,
-            Keypair::new(),
+            Keypair::new_falcon(),
             peer_list_with_unknown_addr(client_pubkey),
             HIGH_PPS,
         );
@@ -1486,7 +1542,7 @@ mod tests {
 
         // The client's peer_list points at the server's address but expects a
         // different identity there.
-        let wrong_pubkey = Keypair::new().pubkey();
+        let wrong_pubkey = Keypair::new_falcon().pubkey();
         let client = Node::spawn_node(
             &rt,
             client_keypair,

@@ -5,7 +5,9 @@ pub mod error;
 pub(crate) mod client;
 pub(crate) use error::close_codes;
 pub mod endpoint;
+pub mod fragment_keys;
 pub(crate) mod server;
+pub use server::{CHANNEL_PROOFS_MISSING, CHANNEL_PROOFS_REJECTED, CHANNEL_PROOFS_VERIFIED};
 pub(crate) mod stats;
 pub(crate) mod transport;
 

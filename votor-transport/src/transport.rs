@@ -1,10 +1,7 @@
 //! Transport tuning constants for a votor-style workload.
 use {
     crate::{ALPENGLOW_ALPN, HANDSHAKE_DRAIN_RATE, MAX_INCOMING_DELAY},
-    quinn::{
-        ClientConfig, IdleTimeout, ServerConfig, TransportConfig, VarInt,
-        crypto::rustls::{QuicClientConfig, QuicServerConfig},
-    },
+    quinn::{ClientConfig, IdleTimeout, ServerConfig, TransportConfig, VarInt},
     solana_keypair::Keypair,
     solana_tls_utils::{
         new_dummy_x509_certificate, tls_client_config_builder, tls_server_config_builder,
@@ -68,7 +65,7 @@ pub(crate) fn new_server_config(
         .expect("rustls accepts our self-signed solana cert/key pair");
     tls.alpn_protocols = vec![ALPENGLOW_ALPN.to_vec()];
     tls.max_early_data_size = 0;
-    let quic = QuicServerConfig::try_from(tls)
+    let quic = solana_tls_utils::quic_server_config(tls)
         .expect("TLS 1.3-only config yields an initial cipher suite");
     let mut cfg = ServerConfig::with_crypto(Arc::new(quic));
     cfg.incoming_buffer_size((DATAGRAM_MTU * 2) as u64);
@@ -76,11 +73,23 @@ pub(crate) fn new_server_config(
     cfg.incoming_buffer_size_total(max_incoming as u64 * DATAGRAM_MTU as u64);
     cfg.max_incoming(max_incoming);
     cfg.retry_token_lifetime(MAX_IDLE_TIMEOUT);
-    cfg.transport_config(Arc::new(new_transport_config(
-        max_datagrams_per_second_per_peer,
-    )));
+    let mut transport = new_transport_config(max_datagrams_per_second_per_peer);
+    // PoC (white paper 5.7): the connecting node sends its post-quantum
+    // channel proof on one small client-to-server stream. Everything else
+    // stays datagram-only.
+    transport
+        .max_concurrent_uni_streams(VarInt::from(1u8))
+        .stream_receive_window(VarInt::from(2048u32));
+    cfg.transport_config(Arc::new(transport));
     cfg.migration(false);
     cfg
+}
+
+/// The identity key with which the node `keypair` proves itself on its
+/// connections. (Before node identities became Falcon key hashes this was a
+/// separate channel key derived from the identity.)
+pub(crate) fn derive_channel_key(keypair: &Keypair) -> solana_tls_utils::ChannelIdentity {
+    solana_tls_utils::ChannelIdentity::derive(keypair)
 }
 
 /// Build the rustls + quinn client config.
@@ -94,7 +103,7 @@ pub(crate) fn new_client_config(
         .expect("rustls accepts our solana cert/key pair");
     tls.enable_early_data = false;
     tls.alpn_protocols = vec![ALPENGLOW_ALPN.to_vec()];
-    let quic = QuicClientConfig::try_from(tls).expect("TLS config should be valid");
+    let quic = solana_tls_utils::quic_client_config(tls).expect("TLS config should be valid");
     let mut cfg = ClientConfig::new(Arc::new(quic));
     cfg.transport_config(Arc::new(new_transport_config(
         max_datagrams_per_second_per_peer,

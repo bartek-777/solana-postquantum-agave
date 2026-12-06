@@ -5,6 +5,9 @@ use {
         PEER_RATE_LIMIT_BURST_WINDOW, PEER_RATE_LIMIT_DOS_WINDOW, PeerListReceiver, close_codes,
         endpoint::{BanCommand, Datagram, KeyUpdateListener},
         error::Error,
+        fragment_keys::{
+            FRAGMENT_KEY_EXPORTER_LABEL, FragmentKey, FragmentKeys, fragment_keys_for,
+        },
         stats::{self, ServerStats, record_server_error},
         transport::new_server_config,
     },
@@ -41,6 +44,11 @@ pub(crate) struct PeerEntry {
 pub(crate) enum InboundConnectionEvent {
     /// A TLS handshake completed and yielded a valid, authenticated peer.
     Accepted {
+        peer: Pubkey,
+        connection: Connection,
+    },
+    /// PoC: the peer also proved possession of its post-quantum channel key.
+    Authenticated {
         peer: Pubkey,
         connection: Connection,
     },
@@ -226,6 +234,60 @@ async fn wait_for_complete_handshake(
         .await;
 }
 
+/// PoC: connections whose post-quantum channel proof verified; ones closed
+/// because the proof they sent was wrong; and ones that ended or timed out
+/// before any proof arrived (which also happens harmlessly, when a peer
+/// reconnects or shuts down right after the handshake). Across all
+/// endpoints in this process.
+pub static CHANNEL_PROOFS_VERIFIED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub static CHANNEL_PROOFS_REJECTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub static CHANNEL_PROOFS_MISSING: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// PoC (white paper 5.7): reads the proof the connecting node sends on its
+/// one stream and checks it against the channel key that node registered on
+/// chain. The proof signs a value that only this TLS session has, so it
+/// cannot be relayed from another connection. On success the connection
+/// goes on to the usual admission checks; otherwise it is closed.
+async fn verify_channel_proof(
+    peer: Pubkey,
+    connection: Connection,
+    events_sender: mpsc::Sender<InboundConnectionEvent>,
+    stats: Arc<ServerStats>,
+) {
+    use agave_pq_auth::channel;
+    // `None`: no proof arrived. `Some(valid)`: one arrived and was checked.
+    let attempt = async {
+        let mut stream = connection.accept_uni().await.ok()?;
+        let proof = stream.read_to_end(channel::PROOF_LEN).await.ok()?;
+        let mut binding = [0u8; channel::BINDING_LEN];
+        connection
+            .export_keying_material(&mut binding, channel::EXPORTER_LABEL, b"")
+            .ok()?;
+        Some(channel::verify_proof(&binding, &peer, &proof))
+    };
+    let outcome = timeout(HANDSHAKE_TIMEOUT, attempt).await.ok().flatten();
+    if outcome == Some(true) {
+        CHANNEL_PROOFS_VERIFIED.fetch_add(1, Ordering::Relaxed);
+        let _ = events_sender
+            .send(InboundConnectionEvent::Authenticated { peer, connection })
+            .await;
+    } else {
+        let remote_addr = connection.remote_address();
+        if outcome == Some(false) {
+            CHANNEL_PROOFS_REJECTED.fetch_add(1, Ordering::Relaxed);
+            warn!("Peer {peer} at {remote_addr} sent a wrong channel proof; closing.");
+        } else {
+            CHANNEL_PROOFS_MISSING.fetch_add(1, Ordering::Relaxed);
+            debug!("Peer {peer} at {remote_addr} sent no channel proof; closing.");
+        }
+        close_codes::INVALID_IDENTITY.close(&connection);
+        record_server_error(&Error::InvalidIdentity(remote_addr), &stats);
+    }
+}
+
 /// Per-connection read loop for an accepted inbound connection.
 pub(crate) struct ConnectionReader {
     connection: Connection,
@@ -315,6 +377,9 @@ pub(crate) struct InboundLoop {
     ban_receiver: mpsc::Receiver<BanCommand>,
     /// Latest version of the admitted peer list.
     peer_list_receiver: PeerListReceiver,
+    /// Where the fragment keys of authenticated inbound connections are
+    /// published; detached unless [`Self::with_fragment_keys`] is called.
+    fragment_keys: Arc<FragmentKeys>,
     /// Identity-rotation notification channel.
     key_updates: KeyUpdateListener,
     /// Endpoints that handle connections. On identity rotation we need to
@@ -336,6 +401,12 @@ pub(crate) struct InboundLoop {
     peer_rate_limit_burst: u64,
     /// Bucket capacity; draining it dry trips flood control.
     peer_rate_limit_burst_dos: u64,
+}
+
+impl Drop for InboundLoop {
+    fn drop(&mut self) {
+        self.fragment_keys.clear_receive_keys();
+    }
 }
 
 impl InboundLoop {
@@ -363,6 +434,7 @@ impl InboundLoop {
             banlist: Banlist::default(),
             ban_receiver,
             peer_list_receiver,
+            fragment_keys: Arc::default(),
             key_updates,
             endpoints,
             peer_state: HashMap::with_hasher(PubkeyHasherBuilder::default()),
@@ -375,6 +447,12 @@ impl InboundLoop {
             peer_rate_limit_burst,
             peer_rate_limit_burst_dos,
         }
+    }
+
+    /// Publishes this loop's fragment keys in `fragment_keys`.
+    pub(crate) fn with_fragment_keys(mut self, fragment_keys: Arc<FragmentKeys>) -> Self {
+        self.fragment_keys = fragment_keys;
+        self
     }
 
     /// Counts the number of peers from which we have live connections.
@@ -421,6 +499,8 @@ impl InboundLoop {
                         endpoint.set_server_config(Some(server_config.clone()));
                     }
                     info!("inbound applied new identity {}", keypair.pubkey());
+                    self.fragment_keys.clear_receive_keys();
+                    self.fragment_keys = fragment_keys_for(&keypair.pubkey());
 
                     let total_closed = self.close_all(close_codes::IDENTITY_CHANGED);
                     self.stats.connection_closed_identity_changed.fetch_add(total_closed, Ordering::Relaxed);
@@ -520,11 +600,48 @@ impl InboundLoop {
     fn handle_event(&mut self, event: InboundConnectionEvent) {
         match event {
             InboundConnectionEvent::Accepted { peer, connection } => {
-                self.maybe_admit_connection(peer, connection)
+                // PoC (white paper 5.7): the certificate only says who the
+                // peer claims to be. Every peer has to prove the claim with
+                // the Falcon-512 key its identity is the hash of before it
+                // is admitted. A banned or unlisted peer is turned away by
+                // the admission checks without looking at a proof.
+                let must_prove = self.peer_list_receiver.borrow().peers.contains_key(&peer)
+                    && !self.banlist.is_banned(&peer);
+                if must_prove {
+                    tokio::spawn(verify_channel_proof(
+                        peer,
+                        connection,
+                        self.events_sender.clone(),
+                        self.stats.clone(),
+                    ));
+                } else {
+                    self.maybe_admit_connection(peer, connection);
+                }
+            }
+            InboundConnectionEvent::Authenticated { peer, connection } => {
+                let stable_id = connection.stable_id();
+                // The key for block fragments this peer sends us; only a
+                // peer that proved its channel key gets one.
+                let mut fragment_key = FragmentKey::default();
+                let exported = connection
+                    .export_keying_material(&mut fragment_key, FRAGMENT_KEY_EXPORTER_LABEL, b"")
+                    .is_ok();
+                self.maybe_admit_connection(peer, connection);
+                let admitted = self.peer_state.get(&peer).is_some_and(|entry| {
+                    entry
+                        .connections
+                        .iter()
+                        .any(|connection| connection.stable_id() == stable_id)
+                });
+                if exported && admitted {
+                    self.fragment_keys
+                        .add_receive_key(peer, stable_id, fragment_key);
+                }
             }
             InboundConnectionEvent::Closed { peer, stable_id } => match self.peer_state.entry(peer)
             {
                 Entry::Occupied(mut slot) => {
+                    self.fragment_keys.remove_receive_key(&peer, stable_id);
                     slot.get_mut()
                         .connections
                         .retain(|c| c.stable_id() != stable_id);
@@ -679,7 +796,7 @@ mod tests {
 
         let mut ports = unique_port_range_for_tests(2);
         let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ports.next().unwrap()));
-        let server_kp = Keypair::new();
+        let server_kp = Keypair::new_falcon();
         // Deliberately no AcceptLoop: nothing drains the queue, so it fills and stays full.
         let server = Endpoint::server(
             new_server_config(&server_kp, 50, MAX_ENDPOINTS),
@@ -687,7 +804,7 @@ mod tests {
         )
         .expect("bind server endpoint");
 
-        let client_kp = Keypair::new();
+        let client_kp = Keypair::new_falcon();
         let mut client = Endpoint::client(SocketAddr::from((
             Ipv4Addr::LOCALHOST,
             ports.next().unwrap(),
@@ -767,7 +884,7 @@ mod tests {
         // Server endpoint driven by the accept loop (where the handshake
         // timeout lives). The control loop is not needed: the handshake never
         // completes, so no Accepted event is ever forwarded.
-        let server_kp = Keypair::new();
+        let server_kp = Keypair::new_falcon();
         let server_cfg = new_server_config(&server_kp, 50, 1);
         let endpoint = Endpoint::server(server_cfg, server_addr).expect("bind server endpoint");
         let server_addr = endpoint.local_addr().expect("server local addr");
@@ -806,7 +923,7 @@ mod tests {
         });
 
         // Client connects to the proxy, so it sends but never hears back.
-        let client_kp = Keypair::new();
+        let client_kp = Keypair::new_falcon();
         let client_cfg = new_client_config(&client_kp, 50);
         let port = unique_port_range_for_tests(1).start;
         let mut client = Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
@@ -848,7 +965,7 @@ mod tests {
         let mut ports = unique_port_range_for_tests(2);
         let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ports.next().unwrap()));
 
-        let server_kp = Keypair::new();
+        let server_kp = Keypair::new_falcon();
         let server_cfg = new_server_config(&server_kp, 50, 1);
         let server_endpoint =
             Endpoint::server(server_cfg, server_addr).expect("bind server endpoint");
@@ -874,14 +991,14 @@ mod tests {
         // Two-cert chain: the end-entity cert1 matches key1 so CertificateVerify
         // passes and the handshake completes, but get_remote_pubkey rejects any
         // chain whose length != 1.
-        let (cert1, key1) = new_dummy_x509_certificate(&Keypair::new());
-        let (cert2, _key2) = new_dummy_x509_certificate(&Keypair::new());
+        let (cert1, key1) = new_dummy_x509_certificate(&Keypair::new_falcon());
+        let (cert2, _key2) = new_dummy_x509_certificate(&Keypair::new_falcon());
         let mut tls = tls_client_config_builder()
             .with_client_auth_cert(vec![cert1, cert2], key1)
             .expect("rustls accepts our two-cert chain");
         tls.alpn_protocols = vec![ALPENGLOW_ALPN.to_vec()];
         let quic_client_config =
-            QuicClientConfig::try_from(tls).expect("TLS config should be valid");
+            solana_tls_utils::quic_client_config(tls).expect("TLS config should be valid");
         let client_cfg = ClientConfig::new(Arc::new(quic_client_config));
 
         let mut client = Endpoint::client(SocketAddr::from((
@@ -934,7 +1051,7 @@ mod tests {
         let mut ports = unique_port_range_for_tests(2);
         let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ports.next().unwrap()));
 
-        let server_kp = Keypair::new();
+        let server_kp = Keypair::new_falcon();
         let server_cfg = new_server_config(&server_kp, 50, 1);
         let endpoint = Endpoint::server(server_cfg, server_addr).expect("bind server endpoint");
 
@@ -960,7 +1077,7 @@ mod tests {
         // but the server rejects it.
         let mut tls = tls_client_config_builder().with_no_client_auth();
         tls.alpn_protocols = vec![ALPENGLOW_ALPN.to_vec()];
-        let quic = QuicClientConfig::try_from(tls).expect("TLS config should be valid");
+        let quic = solana_tls_utils::quic_client_config(tls).expect("TLS config should be valid");
         let client_cfg = ClientConfig::new(Arc::new(quic));
 
         let mut client = Endpoint::client(SocketAddr::from((
@@ -995,6 +1112,107 @@ mod tests {
             stats.handshakes_started.load(Ordering::Relaxed) >= 1,
             "handshake must have started",
         );
+        assert_eq!(
+            stats.handshakes_completed.load(Ordering::Relaxed),
+            0,
+            "handshake must not complete",
+        );
+        assert_eq!(
+            stats.handshake_timed_out.load(Ordering::Relaxed),
+            0,
+            "failure must be recorded as an error, not a timeout",
+        );
+        assert!(
+            events_receiver.try_recv().is_err(),
+            "a failed handshake must not be Accepted",
+        );
+
+        cancel.cancel();
+        let _ = accept_loop_handle.await;
+    }
+
+    /// PoC (white paper 5.7): a peer that offers AES-128-GCM and
+    /// ChaCha20-Poly1305 but not AES-256 is refused during the handshake,
+    /// even with a valid identity certificate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_without_aes_256_is_refused() {
+        refuses_peer_with(solana_tls_utils::crypto_provider_without_aes256_for_tests()).await;
+    }
+
+    /// PoC (white paper 5.7): so is a peer that offers X25519 key exchange
+    /// instead of ML-KEM-768, as an upstream Agave node does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_with_classical_key_exchange_is_refused() {
+        refuses_peer_with(solana_tls_utils::crypto_provider_classical_key_exchange_for_tests())
+            .await;
+    }
+
+    async fn refuses_peer_with(client_provider: solana_tls_utils::CryptoProvider) {
+        let mut ports = unique_port_range_for_tests(2);
+        let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ports.next().unwrap()));
+
+        let server_kp = Keypair::new_falcon();
+        let server_cfg = new_server_config(&server_kp, 50, 1);
+        let endpoint = Endpoint::server(server_cfg, server_addr).expect("bind server endpoint");
+
+        let (events_sender, mut events_receiver) = mpsc::channel(1);
+        let stats = Arc::new(ServerStats::default());
+        let cancel = CancellationToken::new();
+        let accept = AcceptLoop::new(
+            endpoint,
+            events_sender,
+            stats.clone(),
+            cancel.clone(),
+            SocketAddrSpace::Unspecified,
+            TokenBucket::new(
+                HANDSHAKE_BURST,
+                HANDSHAKE_BURST,
+                HANDSHAKE_GLOBAL_RATE as f64,
+            ),
+            MAX_INFLIGHT_HANDSHAKES,
+        );
+        let accept_loop_handle = spawn(accept.run());
+
+        // The client has a proper certificate but no cipher suite or no key
+        // exchange group in common with the server.
+        let (cert, key) = new_dummy_x509_certificate(&Keypair::new_falcon());
+        let mut tls = solana_tls_utils::tls_client_config_builder_with_provider(client_provider)
+        .with_client_auth_cert(vec![cert], key)
+        .expect("rustls accepts our solana cert/key pair");
+        tls.alpn_protocols = vec![ALPENGLOW_ALPN.to_vec()];
+        let quic = QuicClientConfig::try_from(tls).expect("TLS config should be valid");
+        let client_cfg = ClientConfig::new(Arc::new(quic));
+
+        let mut client = Endpoint::client(SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            ports.next().unwrap(),
+        )))
+        .expect("bind client endpoint");
+        client.set_default_client_config(client_cfg);
+        spawn(
+            client
+                .connect(server_addr, "votor")
+                .expect("client connect to server"),
+        );
+
+        // record_server_error routes the ConnectionError to connection_failed or connection_lost.
+        let recorded = |stats: &ServerStats| {
+            stats.connection_failed.load(Ordering::Relaxed)
+                + stats.connection_lost.load(Ordering::Relaxed)
+        };
+        let mut waited = Duration::ZERO;
+        let step = Duration::from_millis(100);
+        while recorded(&stats) == 0 && waited < HANDSHAKE_TIMEOUT {
+            sleep(step).await;
+            waited += step;
+        }
+
+        assert!(
+            recorded(&stats) >= 1,
+            "server did not record the failed handshake",
+        );
+        // With nothing in common the server gives up on the first flight,
+        // before the handshake counts as started.
         assert_eq!(
             stats.handshakes_completed.load(Ordering::Relaxed),
             0,
