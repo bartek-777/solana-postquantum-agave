@@ -5,7 +5,6 @@ use {
     agave_snapshots::{
         SnapshotInterval, paths::BANK_SNAPSHOTS_DIR, snapshot_config::SnapshotConfig,
     },
-    agave_votor_messages::consensus_message::BLS_KEYPAIR_DERIVE_SEED,
     arc_swap::ArcSwap,
     base64::{Engine, prelude::BASE64_STANDARD},
     crossbeam_channel::Receiver,
@@ -19,7 +18,6 @@ use {
         accounts_index::{AccountsIndexConfig, ScanFilter},
         utils::create_accounts_run_and_snapshot_dirs,
     },
-    solana_bls_signatures::keypair::Keypair as BLSKeypair,
     solana_cli_output::CliAccount,
     solana_clock::{DEFAULT_MS_PER_SLOT, Slot},
     solana_commitment_config::CommitmentConfig,
@@ -65,7 +63,10 @@ use {
     },
     solana_runtime::{
         bank_forks::BankForks,
-        genesis_utils::{activate_alpenglow_at_genesis, create_genesis_config_with_leader_ex},
+        genesis_utils::{
+            activate_alpenglow_at_genesis, add_validator_to_genesis,
+            create_genesis_config_with_leader_ex, ValidatorVoteKeypairs,
+        },
         runtime_config::RuntimeConfig,
     },
     solana_sbpf::{elf::Executable, verifier::RequisiteVerifier},
@@ -105,6 +106,10 @@ pub struct UpgradeableProgramInfo {
     pub upgrade_authority: Pubkey,
     pub program_path: PathBuf,
 }
+
+/// PoC: environment variable that adds a staked validator that never runs;
+/// see `initialize_ledger`.
+pub const OFFLINE_VALIDATOR_STAKE_ENV: &str = "AX_OFFLINE_VALIDATOR_STAKE_SOL";
 
 #[derive(Debug)]
 pub struct TestValidatorNodeConfig {
@@ -209,13 +214,10 @@ impl Default for TestValidatorGenesis {
     }
 }
 
-fn derive_bls_pubkey_from_authorized_voter_keypair(
-    authorized_voter_keypair: &Keypair,
-) -> [u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE] {
-    BLSKeypair::derive_from_signer(authorized_voter_keypair, BLS_KEYPAIR_DERIVE_SEED)
-        .unwrap()
-        .public
-        .to_bytes_compressed()
+/// PoC: no BLS key is derived. The vote account field that upstream fills
+/// with one gets the account's voter key tag (not a key).
+fn voter_key_tag(vote_account: &Pubkey) -> [u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE] {
+    agave_votor_messages::ax::voter_key_id(&vote_account.to_bytes())
 }
 
 #[cfg(feature = "dev-context-only-utils")]
@@ -901,9 +903,11 @@ impl TestValidator {
         mint_address: Pubkey,
         config: &TestValidatorGenesis,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let validator_identity = Keypair::new();
-        let validator_vote_account = Keypair::new();
-        let validator_stake_account = Keypair::new();
+        // PoC: a node identity is the hash of a Falcon-512 key.
+        let validator_identity = Keypair::new_falcon();
+        // PoC: Falcon key hashes too (vote account, authorized voter, stake).
+        let validator_vote_account = Keypair::new_falcon();
+        let validator_stake_account = Keypair::new_falcon();
         let validator_identity_lamports = 500 * LAMPORTS_PER_SOL;
         let validator_stake_lamports = 1_000_000 * LAMPORTS_PER_SOL;
         let mint_lamports = 500_000_000 * LAMPORTS_PER_SOL;
@@ -997,9 +1001,7 @@ impl TestValidator {
             &validator_identity.pubkey(),
             &validator_vote_account.pubkey(),
             &validator_stake_account.pubkey(),
-            Some(derive_bls_pubkey_from_authorized_voter_keypair(
-                &validator_vote_account,
-            )),
+            Some(voter_key_tag(&validator_vote_account.pubkey())),
             validator_stake_lamports,
             validator_identity_lamports,
             config.fee_rate_governor.clone(),
@@ -1010,7 +1012,30 @@ impl TestValidator {
         );
         if is_alpenglow_active {
             activate_alpenglow_at_genesis(&mut genesis_config);
+            // PoC: publish the validator's Ax one-time keys.
+            solana_runtime::ax_keys::add_key_table_to_genesis(
+                &mut genesis_config,
+                &validator_vote_account.pubkey(),
+                &validator_vote_account,
+            );
         }
+        // PoC, for slashing experiments: a second validator with this much
+        // stake (in SOL) that never runs. Its vote key pair is written to
+        // the ledger directory, so a test can make it commit to two blocks
+        // and watch a part of its stake burn while the chain lives on.
+        let offline_validator = std::env::var(OFFLINE_VALIDATOR_STAKE_ENV)
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|stake_sol| is_alpenglow_active && *stake_sol > 0)
+            .map(|stake_sol| {
+                let keypairs = ValidatorVoteKeypairs::new_rand();
+                add_validator_to_genesis(
+                    &mut genesis_config,
+                    &keypairs,
+                    stake_sol * LAMPORTS_PER_SOL,
+                );
+                keypairs
+            });
         genesis_config.epoch_schedule = config
             .epoch_schedule
             .as_ref()
@@ -1063,6 +1088,16 @@ impl TestValidator {
                 .to_str()
                 .unwrap(),
         )?;
+
+        if let Some(keypairs) = &offline_validator {
+            write_keypair_file(
+                &keypairs.vote_keypair,
+                ledger_path
+                    .join("offline-vote-account-keypair.json")
+                    .to_str()
+                    .unwrap(),
+            )?;
+        }
 
         // `ledger_exists` should fail until the vote account keypair is written
         assert!(!TestValidatorGenesis::ledger_exists(&ledger_path));
