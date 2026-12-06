@@ -58,6 +58,7 @@ members = [
     "notifier",
     "perf",
     "pq-auth",
+    "vendor/solana-keypair",
     "poh",
     "poh-bench",
     "precompiles",
@@ -634,6 +635,8 @@ lto = "fat"
 codegen-units = 1
 
 [patch.crates-io]
+# PoC: node identities are Falcon-512 key hashes; see vendor/solana-keypair/src/falcon.rs.
+solana-keypair = { path = "vendor/solana-keypair" }
 blstrs = { git = "https://github.com/anza-xyz/blstrs", rev = "a1faffa3420bdaf4102425c43f00cdd815d4f145" }
 # for details, see https://github.com/anza-xyz/crossbeam/commit/5ee1c6ec671d94db14ed9238eb99e59a84555aad
 crossbeam-epoch = { git = "https://github.com/anza-xyz/crossbeam", rev = "5ee1c6ec671d94db14ed9238eb99e59a84555aad" }
