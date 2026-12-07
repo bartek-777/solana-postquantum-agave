@@ -1,0 +1,90 @@
+Reruns after the Ed25519 fix, 2026-12-07 evening. Release build of the fixed code, one machine (Apple M4 Max, 16 cores), which other work kept at a load average near 40 during the runs. Local paths replaced by <work dir>.
+
+===== pq-cluster/local-test.sh 5 validators, TPS=2000, 40,000 transfers
+validator euBU1sWVF9eMQ3o2Y79wzAm7rSrgZvVriKo3aJv5f5v: send <work dir>/v1/validator.info and <work dir>/v1/genesis-keys.yml to the genesis maker
+validator 3G1RScmtCEwm3JaUeJgdGm9RUPT6Jb2v7j7s5a3jGD2a: send <work dir>/v2/validator.info and <work dir>/v2/genesis-keys.yml to the genesis maker
+validator 3ZuRg5WyDkFNxQpnbw95wjTcvpPHJ23qAsQ27m5ABLqz: send <work dir>/v3/validator.info and <work dir>/v3/genesis-keys.yml to the genesis maker
+validator vKaoSAADcyAW6wAXf8qfksYmTKM8Z6NiPuMVYXWgrEM: send <work dir>/v4/validator.info and <work dir>/v4/genesis-keys.yml to the genesis maker
+validator 3TymBMdwPNpie9ksmegCmFzRFwhD6MA1CjVtGJPEyC8R: send <work dir>/v5/validator.info and <work dir>/v5/genesis-keys.yml to the genesis maker
+key config (512-slot key periods), slashing ledger and 0 funded account(s) written to <work dir>/genesis/common.yml
+rent_exemption_threshold is deprecated and will be removed in a future release
+rent_burn_percentage is deprecated and will be removed in a future release
+genesis for 5 validator(s), 400 ms slots, hash 88edKBZWh2rd59X2HZ6u1GDAxLzUf4wosXZWYU3f2fMp
+give every validator: <work dir>/genesis/genesis-ledger.tar.gz and <work dir>/genesis/genesis-hash
+load generator account: FyGArG2CdeGLeYvkYgLp3R8WbHVQ4sQ8jCzmTNcfFMMX (key in <work dir>/genesis/load-key.json)
+== waiting for 5 validators to finalize
+all 5 finalized slot 20 after 25 s; finalized slots now: 20 20 20 20 20 
+nodes in gossip: 5
+== load: 40000 transfers through validator 5
+signed 40000 transfers of 1830 bytes in 0.61 s (65155 per second on 16 threads)
+sent in 20.00 s (2000 per second), 0 refused by the RPC
+landed 40000 of 40000 in 20.45 s from the first send: 1956 transactions per second
+finalized: 40000 of them, 0.01 s after the last one landed
+the destination received 800020000 of 800020000 lamports: every transfer succeeded
+== after the load
+finalized slots: 101 101 101 101 101 
+epoch: 0
+v1: 0 votes dropped, 0 bans, 0 panics
+v2: 0 votes dropped, 0 bans, 0 panics
+v3: 0 votes dropped, 0 bans, 0 panics
+v4: 0 votes dropped, 0 bans, 0 panics
+v5: 0 votes dropped, 0 bans, 0 panics
+REHEARSAL EXIT 0
+
+===== pq-cluster/stress.sh 8 validators
+== 8 validators, 400 ms slots, key periods of 18000 slots, epochs of 8192 slots, genesis 5dgu3U3QrcntuVmxEgqXLvhb94nPKfREGVCP7daNWPJ3
+== all 8 validators finalized slot 20
+== idle
+   [idle] 21s: finalized slots 20 -> 72 (247e-2 per second), not yet final 0 slot(s), 8 validators up, 5094 kbit/s sent per validator, CPU 370% of one core in all
+== load ramp through validator 2
+   1000 transfers per second for 20s:
+      landed 20000 of 20000 in 20.34 s from the first send: 983 transactions per second
+      finalized: 20000 of them, 0.01 s after the last one landed
+      the destination received 200010000 of 200010000 lamports: every transfer succeeded
+   [1000/s] 21s: finalized slots 72 -> 127 (261e-2 per second), not yet final 0 slot(s), 8 validators up, 41558 kbit/s sent per validator, CPU 292% of one core in all
+   2000 transfers per second for 20s:
+      landed 40000 of 40000 in 20.46 s from the first send: 1955 transactions per second
+      finalized: 40000 of them, 0.01 s after the last one landed
+      the destination received 800020000 of 800020000 lamports: every transfer succeeded
+   [2000/s] 22s: finalized slots 127 -> 183 (254e-2 per second), not yet final 0 slot(s), 8 validators up, 74306 kbit/s sent per validator, CPU 290% of one core in all
+   3000 transfers per second for 20s:
+      landed 44331 of 60000 in 24.73 s from the first send: 1793 transactions per second
+      finalized: 44331 of them
+      15669 transfers never reached a block (dropped on the way in); the destination received 1330827326 lamports
+   [3000/s] 35s: finalized slots 183 -> 268 (242e-2 per second), not yet final 1 slot(s), 8 validators up, 74066 kbit/s sent per validator, CPU 186% of one core in all
+   4000 transfers per second for 20s:
+      landed 77970 of 80000 in 21.69 s from the first send: 3594 transactions per second
+      finalized: 77970 of them
+      2030 transfers never reached a block (dropped on the way in); the destination received 3151439872 lamports
+   [4000/s] 32s: finalized slots 269 -> 349 (250e-2 per second), not yet final 0 slot(s), 8 validators up, 100229 kbit/s sent per validator, CPU 202% of one core in all
+== one validator stopped (validator 8), load 1000 per second
+      landed 19939 of 20000 in 20.23 s from the first send: 986 transactions per second
+      finalized: 19939 of them
+      61 transfers never reached a block (dropped on the way in); the destination received 199152817 lamports
+   [1 down] 30s: finalized slots 349 -> 425 (253e-2 per second), not yet final 0 slot(s), 7 validators up, 27375 kbit/s sent per validator, CPU 185% of one core in all
+== two validators stopped (8 and 7), load 1000 per second
+      landed 19967 of 20000 in 20.22 s from the first send: 987 transactions per second
+      finalized: 19967 of them
+      33 transfers never reached a block (dropped on the way in); the destination received 199570403 lamports
+   [2 down] 30s: finalized slots 426 -> 510 (280e-2 per second), not yet final 0 slot(s), 6 validators up, 22985 kbit/s sent per validator, CPU 139% of one core in all
+== both restarted
+   validator 7 back and finalizing slot 551 after 15s
+   validator 8 back and finalizing slot 551 after 15s
+      landed 19972 of 20000 in 20.34 s from the first send: 982 transactions per second
+      finalized: 19972 of them
+      28 transfers never reached a block (dropped on the way in); the destination received 199931445 lamports
+   [after restart] 29s: finalized slots 553 -> 628 (258e-2 per second), not yet final 0 slot(s), 8 validators up, 31795 kbit/s sent per validator, CPU 160% of one core in all
+== settling (no load): do all validators reach the same finalized slot?
+   all within 2 slots of each other: yes, after 0s (lowest 629, highest 629)
+== end
+   finalized slots: 629 629 629 629 629 629 629 629 
+   epoch 0, key period 0
+   v1: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v2: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v3: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v4: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v5: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v6: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v7: 0 votes rejected, 0 bans, 0 panics, 2 journal reads, 0 key table restores
+   v8: 0 votes rejected, 0 bans, 0 panics, 2 journal reads, 0 key table restores
+STRESS EXIT 0

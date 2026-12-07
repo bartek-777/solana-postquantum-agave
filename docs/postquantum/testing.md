@@ -171,9 +171,10 @@ Not run across machines.
 No test or build has been run from this repository's commits. The figures are
 from the working tree the commits were made from. After the last change (no
 Ed25519 for vote program transactions) the wallet and `agave-pq-auth` unit
-tests and the three demos were rerun; the cluster tests were not, because
-they build with the test-only Ed25519 allowance, under which that change has
-no effect.
+tests, the three demos, the 5-validator rehearsal and the 8-validator stress
+run were rerun (`results/rerun-after-fix.txt`); the cluster tests were not,
+because they build with the test-only Ed25519 allowance, under which that
+change has no effect.
 
 ## Inherited tests that fail or are ignored
 

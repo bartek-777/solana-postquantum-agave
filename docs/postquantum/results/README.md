@@ -18,6 +18,7 @@ noted). Counts vary from run to run. One local file path in
 | `stress-8-validators.txt` | 7 December 2026 | `pq-cluster/stress.sh` with 8 validators: load ramp, validators stopped and restarted |
 | `stress-soak-6-validators.txt` | 7 December 2026 | The same with 6 validators and one-minute load steps |
 | `stress-soak-chunk-rate-1.txt` | 7 December 2026 | The run that showed a key chunk rate of one per slot is too low |
+| `rerun-after-fix.txt` | 7 December 2026 | `local-test.sh` with 5 validators and `stress.sh` with 8, on a release build of the code after the last change |
 
 The demo, benchmark and cluster test files were captured before the additions
 of 7 December (restart safety, repair on commitments, validators after
