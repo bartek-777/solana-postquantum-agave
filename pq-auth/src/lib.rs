@@ -268,15 +268,22 @@ pub fn verify_view<const SANITIZED: bool, D: TransactionData>(
 }
 
 /// The fork's transaction signature rule, used by packet ingest, block replay
-/// and RPC: Falcon-512 for everything except simple vote transactions.
+/// and RPC: Falcon-512 for every transaction.
+///
+/// Upstream's TowerBFT votes are transactions signed with Ed25519. They get
+/// no exemption here: a transaction is "simple vote" by its shape alone (one
+/// instruction to the vote program, whichever instruction it is), so an
+/// exemption would let an Ed25519 signature authorize a withdrawal from a
+/// vote account or a change of its authorities, with the account address
+/// read as the Ed25519 public key. Alpenglow votes are not transactions and
+/// are signed with Ax.
 pub fn verify_transaction_view<const SANITIZED: bool, D: TransactionData>(
     view: &TransactionView<SANITIZED, D>,
 ) -> bool {
-    let legacy = is_simple_vote_view(view)
-        || (LEGACY_ED25519_ALLOWED && verify_view(view) == Err(PqAuthError::MissingWitness));
+    let legacy = LEGACY_ED25519_ALLOWED
+        && (is_simple_vote_view(view) || verify_view(view) == Err(PqAuthError::MissingWitness));
     if legacy {
-        // Vote transactions (TowerBFT only) keep Ed25519; Alpenglow votes are
-        // not transactions and are signed with Ax.
+        // Test harness builds only (see `LEGACY_ED25519_ALLOWED`).
         let message = view.message_data();
         let signatures = view.signatures();
         return !signatures.is_empty()

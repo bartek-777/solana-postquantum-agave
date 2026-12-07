@@ -36,3 +36,7 @@ solana-system-interface = { workspace = true, features = ["bincode"] }
 solana-vote-interface = { workspace = true, features = ["bincode"] }
 solana-transaction = { workspace = true, features = ["wincode"] }
 wincode = { workspace = true }
+
+[dev-dependencies]
+# Only to show that an Ed25519-signed transaction is refused.
+ed25519-dalek = { workspace = true }

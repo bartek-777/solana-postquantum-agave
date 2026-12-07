@@ -289,6 +289,7 @@ dependencies = [
  "agave-pq-auth",
  "agave-transaction-view",
  "base64 0.23.1",
+ "ed25519-dalek 2.2.0",
  "hex",
  "rand_core 0.6.4",
  "serde_json",

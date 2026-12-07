@@ -1433,4 +1433,37 @@ mod tests {
         let view = SanitizedTransactionView::try_new_sanitized(&wire[..], &config()).unwrap();
         assert_eq!(verify_view(&view), Err(PqAuthError::MissingWitness));
     }
+
+    /// An old-format transaction with a single vote program instruction is
+    /// what upstream calls a "simple vote" and verifies with Ed25519. Here
+    /// it gets no exemption: a correct Ed25519 signature by the key that is
+    /// the account's address must not authorize a vote account withdrawal.
+    #[test]
+    fn ed25519_signed_vote_program_transaction_is_rejected() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let key = SigningKey::from_bytes(&[5; 32]);
+        let withdrawer = Pubkey::new_from_array(key.verifying_key().to_bytes());
+        let vote_account = Pubkey::new_from_array([8; 32]);
+        let to = Pubkey::new_from_array([7; 32]);
+        let ix = solana_vote_interface::instruction::withdraw(&vote_account, &withdrawer, 42, &to);
+        let mut message = solana_message::legacy::Message::new(&[ix], Some(&withdrawer));
+        message.recent_blockhash = Hash::new_from_array([9; 32]);
+        let signature =
+            solana_signature::Signature::from(key.sign(&message.serialize()).to_bytes());
+        // The Ed25519 signature itself is good ...
+        assert!(signature.verify(withdrawer.as_ref(), &message.serialize()));
+        let transaction = VersionedTransaction {
+            signatures: vec![signature],
+            message: VersionedMessage::Legacy(message),
+        };
+        let wire = wincode::serialize(&transaction).unwrap();
+        let view = SanitizedTransactionView::try_new_sanitized(&wire[..], &config()).unwrap();
+        // ... the transaction has the shape upstream exempts ...
+        assert!(agave_pq_auth::is_simple_vote_view(&view));
+        // ... and the fork refuses it everywhere it checks signatures.
+        assert!(!agave_pq_auth::LEGACY_ED25519_ALLOWED);
+        assert!(!agave_pq_auth::verify_transaction_view(&view));
+        assert!(!verify_wire_transaction(&wire, &config()));
+    }
 }
