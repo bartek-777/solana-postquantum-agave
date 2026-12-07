@@ -1,16 +1,4 @@
-<p align="center">
-  <a href="https://anza.xyz">
-    <img alt="Anza" src="https://i.postimg.cc/VkKTnMM9/agave-logo-talc-1.png" width="250" />
-  </a>
-</p>
-
-[![Agave validator](https://img.shields.io/crates/v/agave-validator.svg)](https://crates.io/crates/agave-validator)
-[![Agave documentation](https://docs.rs/agave-validator/badge.svg)](https://docs.rs/agave-validator)
-[![Build status](https://badge.buildkite.com/b2b925facfdbb575573084bb4b7e1f1ce7f395239672941bf7.svg?branch=master)](https://buildkite.com/anza/agave-secondary)
-[![Release status](https://github.com/anza-xyz/agave/actions/workflows/release.yml/badge.svg)](https://github.com/anza-xyz/agave/actions/workflows/release.yml)
-[![codecov](https://codecov.io/gh/anza-xyz/agave/branch/master/graph/badge.svg)](https://codecov.io/gh/anza-xyz/agave)
-
-# Post-quantum fork
+# Post-quantum Agave (proof of concept)
 
 This repository is a research fork of Agave `v4.4.2`. Transaction signatures,
 validator votes, node identities, gossip, block propagation and channel key
@@ -20,8 +8,15 @@ ML-KEM-768), following section 5 of the Alpenglow white paper v1.2.
 It is a proof of concept: unaudited, not compatible with Solana mainnet or with
 upstream Agave nodes and tooling, and not for use with real funds. Start with
 [POSTQUANTUM.md](POSTQUANTUM.md). Build with `pq-wallet/build.sh` as described
-in [docs/postquantum/testing.md](docs/postquantum/testing.md); the upstream
-instructions below are unchanged and partly do not apply.
+in [docs/postquantum/testing.md](docs/postquantum/testing.md); the
+instructions below are upstream Agave's, unchanged, and partly do not apply.
+
+Report problems as issues in this repository. This is not Agave and has no
+connection to its security process or bug bounty.
+
+---
+
+The rest of this file is the README of upstream Agave `v4.4.2`.
 
 # Building
 
