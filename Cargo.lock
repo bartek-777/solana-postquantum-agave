@@ -61,6 +61,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "agave-ax-sig"
+version = "4.4.2"
+dependencies = [
+ "rand_core 0.6.4",
+ "rayon",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "agave-banking-stage-ingress-types"
 version = "4.4.2"
 dependencies = [
@@ -254,6 +263,47 @@ dependencies = [
  "num-traits",
  "rand 0.9.4",
  "test-case",
+]
+
+[[package]]
+name = "agave-pq-auth"
+version = "4.4.2"
+dependencies = [
+ "agave-transaction-view",
+ "fn-dsa-comm",
+ "fn-dsa-kgen",
+ "fn-dsa-sign",
+ "fn-dsa-vrfy",
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "solana-pubkey 4.3.0",
+ "solana-sdk-ids",
+ "solana-signature",
+]
+
+[[package]]
+name = "agave-pq-wallet"
+version = "4.4.2"
+dependencies = [
+ "agave-ax-sig",
+ "agave-pq-auth",
+ "agave-transaction-view",
+ "base64 0.23.1",
+ "hex",
+ "rand_core 0.6.4",
+ "serde_json",
+ "solana-hash",
+ "solana-instruction 4.0.0",
+ "solana-keypair",
+ "solana-message",
+ "solana-pubkey 4.3.0",
+ "solana-signature",
+ "solana-signer",
+ "solana-stake-interface",
+ "solana-system-interface",
+ "solana-transaction",
+ "solana-vote-interface",
+ "wincode",
 ]
 
 [[package]]
@@ -534,6 +584,7 @@ dependencies = [
  "solana-pubkey 4.3.0",
  "solana-rpc",
  "solana-runtime",
+ "solana-sha256-hasher",
  "solana-signature",
  "solana-signer",
  "solana-signer-store",
@@ -554,6 +605,7 @@ dependencies = [
 name = "agave-votor-messages"
 version = "4.4.2"
 dependencies = [
+ "agave-ax-sig",
  "agave-feature-set",
  "bitvec",
  "crossbeam-channel",
@@ -579,6 +631,7 @@ dependencies = [
 name = "agave-votor-transport"
 version = "4.4.2"
 dependencies = [
+ "agave-pq-auth",
  "anza-quinn",
  "anza-quinn-proto",
  "arrayvec",
@@ -590,6 +643,7 @@ dependencies = [
  "solana-metrics",
  "solana-net-utils",
  "solana-pubkey 4.3.0",
+ "solana-signer",
  "solana-tls-utils",
  "thiserror 2.0.20",
  "tokio",
@@ -1291,8 +1345,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "90dbd31c98227229239363921e60fcf5e558e43ec69094d46fc4996f08d1d5bc"
 dependencies = [
  "bitcoin_hashes 0.14.100",
- "rand 0.7.3",
- "rand_core 0.5.1",
+ "rand 0.8.6",
+ "rand_core 0.6.4",
  "serde",
  "unicode-normalization",
 ]
@@ -2189,6 +2243,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -2244,9 +2299,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.0"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1005a6d4446f5120ef475ad3d2af2b30c49c2c9c6904258e3bb30219bebed5e4"
+checksum = "261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f"
 dependencies = [
  "cmov",
 ]
@@ -2395,6 +2450,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
  "const-oid 0.9.6",
+ "zeroize",
+]
+
+[[package]]
+name = "der"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
+dependencies = [
+ "const-oid 0.10.2",
  "zeroize",
 ]
 
@@ -2601,12 +2666,12 @@ version = "0.16.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee27f32b5c5292967d2d4a9d7f1e0b0aed2c15daded5a60300e4abb9d8020bca"
 dependencies = [
- "der",
+ "der 0.7.10",
  "digest 0.10.7",
  "elliptic-curve",
  "rfc6979",
  "signature 2.2.0",
- "spki",
+ "spki 0.7.3",
 ]
 
 [[package]]
@@ -2624,7 +2689,7 @@ version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
 dependencies = [
- "pkcs8",
+ "pkcs8 0.10.2",
  "signature 2.2.0",
 ]
 
@@ -2698,7 +2763,7 @@ dependencies = [
  "ff",
  "generic-array",
  "group",
- "pkcs8",
+ "pkcs8 0.10.2",
  "rand_core 0.6.4",
  "sec1",
  "subtle",
@@ -2958,6 +3023,45 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b09cf3155332e944990140d967ff5eceb70df778b34f77d8075db46e4704e6d8"
 dependencies = [
  "num-traits",
+]
+
+[[package]]
+name = "fn-dsa-comm"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1635e68ba9d301da36ab5fb4a78e5dc006c3b0faa8ea07f2acb986d880512579"
+dependencies = [
+ "cpufeatures 0.2.17",
+ "rand_core 0.6.4",
+]
+
+[[package]]
+name = "fn-dsa-kgen"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1dcea5794c0cd70a7b084851a6ab8b070c956b332d8b91760d569e5a6778218"
+dependencies = [
+ "fn-dsa-comm",
+ "zeroize",
+]
+
+[[package]]
+name = "fn-dsa-sign"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01a64adea5213c0f5d5f77d862b5d06b56a47dc317f19d7e3b164830c92f4693"
+dependencies = [
+ "fn-dsa-comm",
+ "zeroize",
+]
+
+[[package]]
+name = "fn-dsa-vrfy"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1028459ccd32c695ce0ca44ae5d59ea7046a04bc145004cc1b8aabd91d3457a7"
+dependencies = [
+ "fn-dsa-comm",
 ]
 
 [[package]]
@@ -3561,6 +3665,7 @@ version = "0.4.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3944cf8cf766b40e2a1a333ee5e9b563f854d5fa49d6a8ca2764e97c6eddb214"
 dependencies = [
+ "ctutils",
  "typenum",
 ]
 
@@ -4271,6 +4376,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kem"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
+dependencies = [
+ "crypto-common 0.2.2",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "keystone-ur"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4648,6 +4763,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-kem"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84ca78b66f46050d49fa21693ae8adab2081d8101b65d8067316b6b70b64a0d1"
+dependencies = [
+ "hybrid-array",
+ "kem",
+ "module-lattice",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.1",
+ "sha3 0.12.0",
+ "shake",
+]
+
+[[package]]
 name = "mockall"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4692,6 +4822,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "module-lattice"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4a1e412c8ee83a1c678f427806219c49c96b2511b9f07497514f0e43fb26155"
+dependencies = [
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
 ]
 
 [[package]]
@@ -5246,8 +5387,18 @@ version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
 dependencies = [
- "der",
- "spki",
+ "der 0.7.10",
+ "spki 0.7.3",
+]
+
+[[package]]
+name = "pkcs8"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
+dependencies = [
+ "der 0.8.3",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -6384,9 +6535,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3e97a565f76233a6003f9f5c54be1d9c5bdfa3eccfb189469f11ec4901c47dc"
 dependencies = [
  "base16ct",
- "der",
+ "der 0.7.10",
  "generic-array",
- "pkcs8",
+ "pkcs8 0.10.2",
  "subtle",
  "zeroize",
 ]
@@ -6631,6 +6782,7 @@ dependencies = [
  "cfg-if 1.0.4",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
+ "sha2-asm",
 ]
 
 [[package]]
@@ -6642,6 +6794,15 @@ dependencies = [
  "cfg-if 1.0.4",
  "cpufeatures 0.3.0",
  "digest 0.11.2",
+]
+
+[[package]]
+name = "sha2-asm"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b845214d6175804686b2bd482bcffe96651bb2d1200742b712003504a2dac1ab"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -6658,6 +6819,17 @@ checksum = "75872d278a8f37ef87fa0ddbda7802605cb18344497949862c0d4dcb291eba60"
 dependencies = [
  "digest 0.10.7",
  "keccak 0.1.6",
+]
+
+[[package]]
+name = "sha3"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
+dependencies = [
+ "digest 0.11.2",
+ "keccak 0.2.2",
+ "sponge-cursor",
 ]
 
 [[package]]
@@ -7156,6 +7328,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-ax-keys-program"
+version = "4.4.2"
+dependencies = [
+ "agave-ax-sig",
+ "agave-pq-auth",
+ "solana-instruction-error 3.0.0",
+ "solana-program-runtime",
+ "solana-pubkey 4.3.0",
+ "solana-sdk-ids",
+ "solana-transaction-context",
+ "solana-vote",
+]
+
+[[package]]
 name = "solana-banks-client"
 version = "4.4.2"
 dependencies = [
@@ -7437,9 +7623,11 @@ name = "solana-builtins"
 version = "4.4.2"
 dependencies = [
  "agave-feature-set",
+ "solana-ax-keys-program",
  "solana-bpf-loader-program",
  "solana-compute-budget-program",
  "solana-hash",
+ "solana-pq-witness-program",
  "solana-program-runtime",
  "solana-pubkey 4.3.0",
  "solana-sdk-ids",
@@ -7454,6 +7642,7 @@ name = "solana-builtins-default-costs"
 version = "4.4.2"
 dependencies = [
  "agave-feature-set",
+ "agave-pq-auth",
  "ahash 0.8.12",
  "qualifier_attr",
  "solana-pubkey 4.3.0",
@@ -8229,6 +8418,7 @@ name = "solana-entry"
 version = "4.4.2"
 dependencies = [
  "agave-logger",
+ "agave-pq-auth",
  "agave-reserved-account-keys",
  "agave-transaction-view",
  "agave-votor-messages",
@@ -8641,6 +8831,7 @@ name = "solana-gossip"
 version = "4.4.2"
 dependencies = [
  "agave-logger",
+ "agave-pq-auth",
  "agave-random",
  "agave-votor-messages",
  "anyhow",
@@ -8862,7 +9053,7 @@ version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed1c0d16d6fdeba12291a1f068cdf0d479d9bff1141bf44afd7aa9d485f65ef8"
 dependencies = [
- "sha3",
+ "sha3 0.10.8",
  "solana-define-syscall 4.0.1",
  "solana-hash",
 ]
@@ -8896,12 +9087,17 @@ dependencies = [
 [[package]]
 name = "solana-keypair"
 version = "4.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "240dc6ce700f5b34df364ed433208079617f7f68cbfc005bf487d1c78ce4c970"
 dependencies = [
  "five8",
  "five8_core",
+ "fn-dsa-comm",
+ "fn-dsa-kgen",
+ "fn-dsa-sign",
+ "fn-dsa-vrfy",
  "rand 0.9.4",
+ "rand_core 0.6.4",
+ "serde_json",
+ "sha2 0.10.9",
  "solana-address 2.7.0",
  "solana-derivation-path",
  "solana-ed25519",
@@ -8909,6 +9105,7 @@ dependencies = [
  "solana-seed-phrase",
  "solana-signature",
  "solana-signer",
+ "static_assertions",
  "zeroize",
 ]
 
@@ -9114,14 +9311,19 @@ dependencies = [
 name = "solana-local-cluster"
 version = "4.4.2"
 dependencies = [
+ "agave-ax-sig",
+ "agave-bls-sigverify",
  "agave-feature-set",
  "agave-logger",
+ "agave-pq-auth",
+ "agave-pq-wallet",
  "agave-snapshots",
  "agave-votor",
  "agave-votor-messages",
  "agave-votor-transport",
  "arc-swap",
  "assert_matches",
+ "base64 0.23.1",
  "crossbeam-channel",
  "fs_extra",
  "gag",
@@ -9129,6 +9331,7 @@ dependencies = [
  "log",
  "rand 0.9.4",
  "rayon",
+ "serde_json",
  "serial_test",
  "solana-account",
  "solana-accounts-db",
@@ -9148,6 +9351,7 @@ dependencies = [
  "solana-gossip",
  "solana-hard-forks",
  "solana-hash",
+ "solana-instruction 4.0.0",
  "solana-keypair",
  "solana-leader-schedule",
  "solana-ledger",
@@ -9167,6 +9371,7 @@ dependencies = [
  "solana-runtime",
  "solana-sdk-ids",
  "solana-shred-version",
+ "solana-signature",
  "solana-signer",
  "solana-slot-hashes",
  "solana-stake-interface",
@@ -9380,6 +9585,7 @@ name = "solana-perf"
 version = "4.4.2"
 dependencies = [
  "agave-logger",
+ "agave-pq-auth",
  "agave-random",
  "agave-transaction-view",
  "ahash 0.8.12",
@@ -9495,6 +9701,14 @@ dependencies = [
  "light-poseidon",
  "solana-define-syscall 5.2.0",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "solana-pq-witness-program"
+version = "4.4.2"
+dependencies = [
+ "agave-pq-auth",
+ "solana-program-runtime",
 ]
 
 [[package]]
@@ -9894,6 +10108,7 @@ name = "solana-rpc"
 version = "4.4.2"
 dependencies = [
  "agave-feature-set",
+ "agave-pq-auth",
  "agave-reserved-account-keys",
  "agave-snapshots",
  "agave-votor-messages",
@@ -10166,6 +10381,7 @@ dependencies = [
  "agave-feature-set",
  "agave-fs",
  "agave-logger",
+ "agave-pq-auth",
  "agave-precompiles",
  "agave-reserved-account-keys",
  "agave-snapshots",
@@ -10392,7 +10608,7 @@ dependencies = [
  "k256",
  "serde",
  "serde_derive",
- "sha3",
+ "sha3 0.10.8",
  "solana-instruction 3.5.1",
  "solana-sdk-ids",
  "solana-signature",
@@ -11199,7 +11415,9 @@ checksum = "0ced92c60aa76ec4780a9d93f3bd64dfa916e1b998eacc6f1c110f3f444f02c9"
 name = "solana-tls-utils"
 version = "4.4.2"
 dependencies = [
+ "agave-pq-auth",
  "anza-quinn",
+ "ml-kem",
  "rustls",
  "rustls-webpki",
  "solana-keypair",
@@ -11467,8 +11685,10 @@ dependencies = [
  "agave-logger",
  "agave-votor",
  "agave-votor-messages",
+ "agave-votor-transport",
  "assert_matches",
  "bencher",
+ "blake3",
  "bs58",
  "bytes",
  "crossbeam-channel",
@@ -11678,6 +11898,7 @@ dependencies = [
 name = "solana-vote-program"
 version = "4.4.2"
 dependencies = [
+ "agave-ax-sig",
  "agave-feature-set",
  "agave-logger",
  "assert_matches",
@@ -11821,7 +12042,7 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "sha2 0.11.0",
- "sha3",
+ "sha3 0.10.8",
  "shake",
  "solana-address 2.7.0",
  "solana-derivation-path",
@@ -11869,7 +12090,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
 dependencies = [
  "base64ct",
- "der",
+ "der 0.7.10",
+]
+
+[[package]]
+name = "spki"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
+dependencies = [
+ "base64ct",
+ "der 0.8.3",
 ]
 
 [[package]]
