@@ -6757,6 +6757,135 @@ fn test_alpenglow_ax_key_rotation() {
     assert_eq!(key_messages_rejected, 0);
 }
 
+/// PoC measurement (white paper v1.2, section 6.4, table 24 and the text
+/// above it): what a validator sends on the vote transport per slot and per
+/// peer in a healthy cluster. The paper's estimate is two 1,036-byte
+/// messages and one 76-byte message per peer and slot, 2,148 bytes, counting
+/// a 16-byte MAC and 28 bytes of UDP and IP header in each. Per-peer cost
+/// does not depend on the number of validators, so four nodes are enough to
+/// compare. Prints the figures; fails only if they are far off.
+#[test]
+#[serial]
+fn test_alpenglow_vote_bandwidth() {
+    use {
+        agave_votor_transport::wire_stats as wire,
+        std::sync::atomic::Ordering::Relaxed,
+    };
+    const NUM_NODES: usize = 4;
+    const SLOTS: u64 = 120;
+    agave_logger::setup_with_default(RUST_LOG_FILTER);
+    let validator_keys = (0..NUM_NODES)
+        .map(|i| {
+            (
+                ValidatorKeys {
+                    node_keypair: Arc::new(keypair_from_seed(&[i as u8; 32]).unwrap().to_falcon()),
+                    vote_keypair: Arc::new(Keypair::new_falcon()),
+                },
+                true,
+            )
+        })
+        .collect::<Vec<_>>();
+    let rpc_node = validator_keys[0].0.node_keypair.pubkey();
+    let mut validator_config = ValidatorConfig::default_for_test();
+    validator_config.wait_for_supermajority = Some(0);
+    let mut config = ClusterConfig {
+        validator_configs: make_identical_validator_configs(&validator_config, NUM_NODES),
+        validator_keys: Some(validator_keys),
+        node_stakes: vec![DEFAULT_NODE_STAKE; NUM_NODES],
+        slots_per_epoch: MINIMUM_SLOTS_PER_EPOCH * 16,
+        stakers_slot_offset: MINIMUM_SLOTS_PER_EPOCH * 16,
+        skip_warmup_slots: true,
+        poh_config: PohConfig {
+            target_tick_duration: PohConfig::default().target_tick_duration,
+            hashes_per_tick: None,
+            target_tick_count: None,
+        },
+        ..ClusterConfig::default()
+    };
+    // One key period covers the whole run: the next period's table is still
+    // handed out in chunks during it, counted separately below.
+    solana_runtime::ax_keys::set_genesis_key_period_slots(512);
+    let cluster = LocalCluster::new_alpenglow(&mut config, SocketAddrSpace::Unspecified);
+    solana_runtime::ax_keys::set_genesis_key_period_slots(
+        agave_votor_messages::ax::DEFAULT_KEY_TABLE_SLOTS,
+    );
+    let rpc_client = RpcClient::new(format!(
+        "http://{}",
+        cluster.validators[&rpc_node].info.contact_info.rpc().unwrap()
+    ));
+    let finalized = || rpc_client.get_slot_with_commitment(CommitmentConfig::finalized()).unwrap();
+    let wait_for = |slot: Slot| {
+        let start = Instant::now();
+        while finalized() < slot {
+            assert!(start.elapsed() < Duration::from_secs(240), "finalized slot stuck below {slot}");
+            sleep(Duration::from_millis(100));
+        }
+    };
+    wait_for(24);
+    for counter in wire::BROADCASTS.iter().chain(&wire::BROADCAST_BYTES) {
+        counter.store(0, Relaxed);
+    }
+    for counter in [&wire::DATAGRAMS, &wire::DATAGRAM_BYTES, &wire::UDP_PACKETS, &wire::UDP_BYTES] {
+        counter.store(0, Relaxed);
+    }
+    let first = finalized();
+    wire::MEASURE.store(true, Relaxed);
+    let started = Instant::now();
+    wait_for(first + SLOTS);
+    wire::MEASURE.store(false, Relaxed);
+    let slots = (finalized() - first) as f64;
+    let seconds = started.elapsed().as_secs_f64();
+    let (nodes, peers) = (NUM_NODES as f64, (NUM_NODES - 1) as f64);
+
+    println!(
+        "bandwidth: {slots} slots in {seconds:.1} s ({:.0} ms per slot), {NUM_NODES} validators",
+        seconds * 1000.0 / slots
+    );
+    let mut vote_bytes_per_peer_slot = 0.0;
+    for (index, (tag, name)) in wire::KINDS.iter().enumerate() {
+        let count = wire::BROADCASTS[index].load(Relaxed) as f64;
+        if count == 0.0 {
+            continue;
+        }
+        let bytes = wire::BROADCAST_BYTES[index].load(Relaxed) as f64;
+        println!(
+            "bandwidth: {name}: {:.0} bytes each, {:.2} per validator per slot",
+            bytes / count,
+            count / slots / nodes
+        );
+        // Everything but key table chunks is what the paper's figure covers.
+        if *tag != 14 {
+            vote_bytes_per_peer_slot += bytes / slots / nodes;
+        }
+    }
+    let datagrams = wire::DATAGRAMS.load(Relaxed) as f64;
+    let datagram_bytes = wire::DATAGRAM_BYTES.load(Relaxed) as f64;
+    let udp_packets = wire::UDP_PACKETS.load(Relaxed) as f64;
+    let udp_bytes = wire::UDP_BYTES.load(Relaxed) as f64;
+    let on_wire = (udp_bytes + 28.0 * udp_packets) / slots / nodes / peers;
+    println!(
+        "bandwidth: per validator, per peer, per slot: {:.0} bytes of votes, approvals and \
+         commitments before framing (paper: 2,148 with MAC and headers); {:.0} bytes of everything \
+         before framing; {on_wire:.0} bytes on the wire with QUIC, UDP and IP headers, in {:.1} \
+         packets ({:.0} bytes of framing per message)",
+        vote_bytes_per_peer_slot,
+        datagram_bytes / slots / nodes / peers,
+        udp_packets / slots / nodes / peers,
+        (udp_bytes + 28.0 * udp_packets - datagram_bytes) / datagrams,
+    );
+    println!(
+        "bandwidth: at 1,500 validators that is {:.0} Mbit/s per validator for votes at this slot \
+         time (paper: 129 Mbit/s at 200 ms slots)",
+        on_wire * 1_499.0 * 8.0 / (seconds / slots) / 1e6
+    );
+    assert!(datagrams > 0.0 && udp_bytes >= datagram_bytes);
+    // Within a factor of the paper's estimate either way.
+    assert!(
+        (1_000.0..4_300.0).contains(&vote_bytes_per_peer_slot),
+        "{vote_bytes_per_peer_slot} bytes per peer and slot"
+    );
+}
+
 /// PoC: a validator that was not in genesis joins a running chain. It
 /// registers with ordinary Falcon-signed transactions (vote account with the
 /// tag in place of a BLS key, key roots account at a seeded address, roots
@@ -6965,6 +7094,31 @@ fn test_alpenglow_validator_joins_after_genesis() {
          finalized_blocks={blocks}",
         2 * slots_per_epoch
     );
+    // Vote credits (white paper: nothing; this fork: the leader attests in
+    // its footer who voted eight slots earlier). Every validator earns
+    // them, the new one from the epoch its stake counts.
+    let vote_accounts = rpc_client.get_vote_accounts().unwrap();
+    let credits: HashMap<String, u64> = vote_accounts
+        .current
+        .iter()
+        .chain(&vote_accounts.delinquent)
+        .map(|account| {
+            let total = account.epoch_credits.last().map(|(_, credits, _)| *credits).unwrap_or(0);
+            (account.vote_pubkey.clone(), total)
+        })
+        .collect();
+    let newcomer_credits = credits.get(&vote.to_string()).copied().unwrap_or(0);
+    let mut others: Vec<u64> = credits
+        .iter()
+        .filter(|(account, _)| **account != vote.to_string())
+        .map(|(_, credits)| *credits)
+        .collect();
+    others.sort_unstable();
+    println!("vote credits: genesis validators {others:?}, new validator {newcomer_credits}");
+    assert_eq!(others.len(), NUM_NODES);
+    assert!(others[0] > 50, "a genesis validator earned only {} vote credits", others[0]);
+    assert!(newcomer_credits > 10, "the new validator earned only {newcomer_credits} vote credits");
+    assert!(newcomer_credits < others[0], "the new validator cannot have voted in as many slots");
     assert!(leader_slots > 0, "the new validator was never in the leader schedule");
     // Its first leader slots can pass before the others have its key table;
     // most of its blocks must be finalized.

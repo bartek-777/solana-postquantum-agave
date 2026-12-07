@@ -139,6 +139,9 @@ pub(crate) struct OutboundLoop {
     /// Per-peer send-only connection state.
     /// Size is limited to the peer_list size by reconcile task.
     peer_state: HashMap<Pubkey, PeerState, PubkeyHasherBuilder>,
+    /// PoC measurement: per peer, the UDP packets and bytes of its
+    /// connection already counted (see `wire_stats`).
+    udp_seen: HashMap<Pubkey, (u64, u64)>,
     in_flight_handshakes: JoinSet<HandshakeOutcome>,
     reverse_datagram_readers: JoinSet<()>,
     cancel: CancellationToken,
@@ -172,6 +175,7 @@ impl OutboundLoop {
             key_updates,
             peer_list_receiver,
             peer_state: HashMap::with_hasher(PubkeyHasherBuilder::default()),
+            udp_seen: HashMap::new(),
             in_flight_handshakes: JoinSet::new(),
             reverse_datagram_readers: JoinSet::new(),
             cancel,
@@ -418,7 +422,24 @@ impl OutboundLoop {
             }
         }
         self.stats.datagrams_sent.fetch_add(sent, Ordering::Relaxed);
+        if crate::wire_stats::MEASURE.load(Ordering::Relaxed) {
+            use crate::wire_stats::{DATAGRAMS, DATAGRAM_BYTES, UDP_BYTES, UDP_PACKETS};
+            DATAGRAMS.fetch_add(sent, Ordering::Relaxed);
+            DATAGRAM_BYTES.fetch_add(sent.saturating_mul(message.len() as u64), Ordering::Relaxed);
+            // What the connections put on the wire since the last look.
+            for (peer, state) in self.peer_state.iter() {
+                let PeerState::Established { connection, .. } = state else {
+                    continue;
+                };
+                let udp = connection.stats().udp_tx;
+                let seen = self.udp_seen.entry(*peer).or_insert((0, 0));
+                UDP_PACKETS.fetch_add(udp.datagrams.saturating_sub(seen.0), Ordering::Relaxed);
+                UDP_BYTES.fetch_add(udp.bytes.saturating_sub(seen.1), Ordering::Relaxed);
+                *seen = (udp.datagrams, udp.bytes);
+            }
+        }
         for peer in dead_peers {
+            self.udp_seen.remove(&peer);
             self.peer_state.remove(&peer);
             self.fragment_keys.remove_send_key(&peer);
         }

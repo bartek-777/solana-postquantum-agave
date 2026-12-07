@@ -311,7 +311,10 @@ impl VotingService {
         egress: &mpsc::Sender<Bytes>,
     ) {
         let buf = match wincode::serialize(message) {
-            Ok(buf) => Bytes::from(buf),
+            Ok(buf) => {
+                agave_votor_transport::wire_stats::note_broadcast(&buf);
+                Bytes::from(buf)
+            }
             Err(err) => {
                 error!("Failed to serialize alpenglow message: {err:?}");
                 return;

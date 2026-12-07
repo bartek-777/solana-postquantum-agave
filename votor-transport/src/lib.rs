@@ -2,6 +2,54 @@
 
 pub mod error;
 
+/// PoC: byte counts on the vote transport, for comparing with the bandwidth
+/// figures of the Alpenglow white paper (v1.2, section 6.4). Off unless a
+/// test or tool switches `MEASURE` on; then process-wide totals are kept of
+/// what every node in the process sent.
+pub mod wire_stats {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    /// Message kinds, by the tag byte of the wire encoding.
+    pub const KINDS: [(u8, &str); 9] = [
+        (1, "notarization vote"),
+        (2, "finalization vote"),
+        (3, "skip vote"),
+        (4, "notarization-fallback vote"),
+        (5, "skip-fallback vote"),
+        (14, "key table chunk"),
+        (15, "approval"),
+        (16, "block commitment"),
+        (0, "other"),
+    ];
+
+    pub static MEASURE: AtomicBool = AtomicBool::new(false);
+    /// Messages handed to the transport for broadcast, by kind (index into
+    /// [`KINDS`]), and their bytes before any transport framing.
+    pub static BROADCASTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    pub static BROADCAST_BYTES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    /// Datagrams sent to peers (one per peer per broadcast) and their bytes.
+    pub static DATAGRAMS: AtomicU64 = AtomicU64::new(0);
+    pub static DATAGRAM_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// UDP payloads the QUIC connections actually sent, and their bytes:
+    /// the datagrams above plus QUIC's header, authentication tag,
+    /// acknowledgements and keep-alives. Without the 28 bytes of UDP and IP
+    /// header per packet.
+    pub static UDP_PACKETS: AtomicU64 = AtomicU64::new(0);
+    pub static UDP_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    /// Notes a message handed to the transport; `message` is its encoding.
+    pub fn note_broadcast(message: &[u8]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !MEASURE.load(Relaxed) {
+            return;
+        }
+        let tag = message.get(1).copied().unwrap_or(0);
+        let index = KINDS.iter().position(|(kind, _)| *kind == tag).unwrap_or(KINDS.len() - 1);
+        BROADCASTS[index].fetch_add(1, Relaxed);
+        BROADCAST_BYTES[index].fetch_add(message.len() as u64, Relaxed);
+    }
+}
+
 pub(crate) mod client;
 pub(crate) use error::close_codes;
 pub mod endpoint;
