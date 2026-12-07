@@ -1,0 +1,14 @@
+bandwidth: 120 slots in 47.4 s (395 ms per slot), 4 validators
+bandwidth: notarization vote: 1005 bytes each, 1.00 per validator per slot
+bandwidth: finalization vote: 45 bytes each, 0.98 per validator per slot
+bandwidth: key table chunk: 848 bytes each, 2.00 per validator per slot
+bandwidth: approval: 1009 bytes each, 1.00 per validator per slot
+bandwidth: block commitment: 1005 bytes each, 0.75 per validator per slot
+bandwidth: per validator, per peer, per slot: votes and approvals 2058 bytes in 2.98 messages (paper: 2,016 in 3); framing 61 bytes per message (paper: 44: 16 MAC, 28 UDP and IP); on the wire 2239 bytes (paper: 2,148)
+bandwidth: at 1,500 validators and 200 ms slots that is 134 Mbit/s per validator for votes and approvals (paper: 129 Mbit/s)
+bandwidth: besides, per peer and slot: key table chunks 1696 bytes (paper: 298, each table sent once per epoch; here it is re-sent in a loop), block commitments 754 bytes (every node is a relay here); all messages on the wire 4855 bytes in 5.8 UDP packets
+
+Measured 2026-12-07 by local-cluster test test_alpenglow_vote_bandwidth (4 validators on one machine,
+debug build, 120 finalized slots). Paper: Alpenglow white paper v1.2, section 6.4, table 24 and the
+paragraph before it (2 x 1,036 + 76 = 2,148 bytes per peer and slot; 129 Mbit/s at 1,500 validators
+and 200 ms slots). Byte counts do not depend on the build type or on the number of validators.

@@ -12,6 +12,8 @@ noted). Counts vary from run to run. One local file path in
 | `demo-key-registry.txt` | 7 December 2026 | `pq-wallet/demo-key-root.sh` |
 | `demo-slashing.txt` | 7 December 2026 | `pq-wallet/demo-slashing.sh` |
 | `ax-cluster-tests.txt` | 5 to 7 December 2026 | Summaries of the cluster test runs after each stage, oldest first |
+| `bandwidth-vs-paper.txt` | 7 December 2026 | `test_alpenglow_vote_bandwidth`: vote transport bytes per peer and slot next to white paper 6.4 |
 
-All were captured before the additions of 7 December (restart safety, repair
-on commitments, validators after genesis, vote credits).
+All except `bandwidth-vs-paper.txt` were captured before the additions of
+7 December (restart safety, repair on commitments, validators after genesis,
+vote credits).

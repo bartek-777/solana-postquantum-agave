@@ -63,7 +63,7 @@ paper leaves open.
 | 5.7 ML-KEM-768 channels, AES-192 minimum | Done: ML-KEM-768 only, AES-256-GCM only, on every QUIC channel |
 | 5.7 External finalization proofs | Done, all three forms, served over RPC and verified by the wallet |
 | 5.7 Standstill re-broadcast of votes and approvals | Done |
-| 6.4 Bandwidth figures | Open. A cluster test measures the vote transport, but no result is recorded and it needs a release build. Vote sizes match: 1,005 and 45 bytes before transport headers |
+| 6.4 Bandwidth figures | Votes and approvals measured: 2,239 bytes per peer and slot on the wire against the paper's 2,148 (4% above; QUIC framing and 13 bytes of extra fields per message). Key table chunks are 1,696 bytes per peer and slot against the paper's 298, because tables are re-sent in a loop. Rotor's data bandwidth is not measured |
 
 ## Quick start
 
@@ -86,8 +86,9 @@ made by a Falcon identity.
 
 ## Known limits
 
-- **Prototype quality.** Dev builds only. No throughput, bandwidth or
-  large-cluster measurement. The largest cluster run is 4 validators and one
+- **Prototype quality.** Dev builds only. No throughput or large-cluster
+  measurement; `pq-wallet bench-transfers` is a first load generator and has
+  only sent 300 transfers to one validator. The largest cluster run is 4 validators and one
   non-voting node in one process.
 - **Not compatible** with stock Solana tooling. The CLI, faucet, program deploy
   and web wallets cannot sign for this chain. `pq-wallet` covers transfers and

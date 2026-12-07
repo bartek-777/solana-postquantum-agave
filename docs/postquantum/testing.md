@@ -95,7 +95,7 @@ pq-wallet/build.sh test -p solana-local-cluster --test local_cluster -- \
 | `test_alpenglow_finalization_proof` | Four validators and a non-voting node all serve a proof that verifies; prints the Rotor, fragment and channel counters |
 | `test_alpenglow_validator_joins_after_genesis` | A validator registers by its own transactions, gets leader slots and vote credits |
 | `test_alpenglow_restart_keeps_ax_keys` | A restarted validator reads peers' key tables and its used-key journal from disk |
-| `test_alpenglow_vote_bandwidth` | Prints what a validator sends on the vote transport per slot and per peer, next to the estimate of white paper 6.4 |
+| `test_alpenglow_vote_bandwidth` | Prints what a validator sends on the vote transport per slot and per peer, next to the estimate of white paper 6.4. Result in `results/bandwidth-vs-paper.txt` |
 
 The 53 local-cluster tests that do not use Alpenglow were never run and are
 expected to fail: TowerBFT votes are Ed25519 transactions.
@@ -125,9 +125,31 @@ commitments, validators after genesis, vote credits):
 | Three demos | exit 0 |
 
 The three cluster tests added on 7 December (a validator joining after
-genesis, restart with saved keys, vote bandwidth) are not part of that run. Of
-them, the notes record one result: `test_alpenglow_restart_keeps_ax_keys`
-restored 6 tables from disk with 0 votes rejected.
+genesis, restart with saved keys, vote bandwidth) are not part of that run.
+The notes record two results for them:
+
+- `test_alpenglow_restart_keeps_ax_keys` restored 6 tables from disk with 0
+  votes rejected.
+- `test_alpenglow_vote_bandwidth`, 4 validators over 120 slots: votes and
+  approvals are 2,239 bytes per peer and slot on the wire, against the paper's
+  2,148; that is 134 Mbit/s per validator at 1,500 validators and 200 ms slots,
+  against 129. Key table chunks add 1,696 bytes per peer and slot, where the
+  paper counts 298: the next table is re-sent in a loop, which is a tunable to
+  lower before a large test.
+
+## Load generator
+
+```bash
+pq-wallet bench-transfers <keyfile> [--count N] [--threads T] [--url URL]
+```
+
+It signs N Falcon transfers of distinct amounts to a fresh account and sends
+them over T RPC connections without preflight, then reports the signing rate,
+the send rate and how many landed and finalized. Nothing else may send
+transactions during the run, because the landed count is the chain's
+transaction counter. Recorded so far: 300 transfers on 4 connections to one
+validator in a dev build, all landed and finalized. That says nothing about
+capacity.
 
 No test or build has been run from this repository's commits. The figures are
 from the working tree the commits were made from.

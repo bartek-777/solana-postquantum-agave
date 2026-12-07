@@ -12,7 +12,7 @@ with the white paper section it implements.
 |---|---|---|
 | `ax-sig/` | `agave-ax-sig` | Ax one-time signatures, key layout, key tree and distribution, relay sampling, finality and equivocation proofs, registry instruction encoding, slashing ledger. No dependency on the rest of the tree |
 | `pq-auth/` | `agave-pq-auth` | Falcon transaction witnesses, address derivation, channel proof |
-| `pq-wallet/` | `agave-pq-wallet` | Wallet and operator tool, build wrapper, three demo scripts |
+| `pq-wallet/` | `agave-pq-wallet` | Wallet and operator tool, load generator, build wrapper, three demo scripts |
 | `programs/pq-witness/` | `solana-pq-witness-program` | No-op built-in whose instruction data carries Falcon keys and signatures |
 | `programs/ax-keys/` | `solana-ax-keys-program` | Key registry: key roots, late validator registration, equivocation reports |
 | `vendor/solana-keypair/` | `solana-keypair` 4.0.0, modified | `Keypair` with a Falcon kind; substituted through `[patch.crates-io]` |
@@ -102,7 +102,10 @@ Each is a constant, so it can be turned back on to compare.
   `block_user_agent`.
 - Commit key roots from inside the validator for validators that rarely lead.
 - Nodes reporting equivocation proofs on their own.
-- A release build, a Falcon load generator, and a multi-machine genesis and
+- A release build, throughput measurement (`pq-wallet bench-transfers` is a
+  first load generator; it sends through RPC), and a multi-machine genesis and
   launch path. `solana-genesis` does not create a validator's Ax key accounts.
-- Measurements: Rotor and gossip at scale, the bandwidth figures of white
-  paper 6.4, fragment loss from key churn on reconnect.
+- Lower the key table chunk rate: chunks are 1,696 bytes per peer and slot
+  against the paper's 298.
+- Measurements: Rotor's data bandwidth, Rotor and gossip at scale, fragment
+  loss from key churn on reconnect.
