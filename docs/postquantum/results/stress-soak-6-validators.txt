@@ -1,0 +1,43 @@
+== 6 validators, 400 ms slots, key periods of 512 slots, epochs of 8192 slots, genesis Di7Veb97a93qf4ZFcd5X6Nt2ztuG3KDeB5F148UiHuYf
+== all 6 validators finalized slot 20
+== idle
+   [idle] 20s: finalized slots 22 -> 73 (255e-2 per second), not yet final 0 slot(s), 6 validators up, 4782 kbit/s sent per validator, CPU 109% of one core in all
+== load ramp through validator 2
+   1000 transfers per second for 60s:
+      landed 58523 of 60000 in 60.18 s from the first send: 973 transactions per second
+      finalized: 58523 of them
+      1477 transfers never reached a block (dropped on the way in); the destination received 1730312515 lamports
+   [1000/s] 70s: finalized slots 74 -> 251 (252e-2 per second), not yet final 0 slot(s), 6 validators up, 35671 kbit/s sent per validator, CPU 178% of one core in all
+   2000 transfers per second for 60s:
+      landed 110767 of 120000 in 61.63 s from the first send: 1797 transactions per second
+      finalized: 110767 of them
+      9233 transfers never reached a block (dropped on the way in); the destination received 6574985727 lamports
+   [2000/s] 72s: finalized slots 252 -> 432 (250e-2 per second), not yet final 0 slot(s), 6 validators up, 67564 kbit/s sent per validator, CPU 149% of one core in all
+== one validator stopped (validator 6), load 1000 per second
+      landed 56529 of 60000 in 60.35 s from the first send: 937 transactions per second
+      finalized: 56529 of them
+      3471 transfers never reached a block (dropped on the way in); the destination received 1691944609 lamports
+   [1 down] 70s: finalized slots 433 -> 619 (265e-2 per second), not yet final 0 slot(s), 5 validators up, 33216 kbit/s sent per validator, CPU 45% of one core in all
+== two validators stopped (6 and 5), load 1000 per second
+      landed 44836 of 60000 in 60.24 s from the first send: 744 transactions per second
+      finalized: 44836 of them
+      15164 transfers never reached a block (dropped on the way in); the destination received 1337307653 lamports
+   [2 down] 71s: finalized slots 619 -> 826 (291e-2 per second), not yet final 0 slot(s), 4 validators up, 28597 kbit/s sent per validator, CPU 173% of one core in all
+== both restarted
+   validator 5 back and finalizing slot 866 after 19s
+   validator 6 back and finalizing slot 866 after 23s
+      landed 58505 of 60000 in 60.13 s from the first send: 973 transactions per second
+      finalized: 58505 of them
+      1495 transfers never reached a block (dropped on the way in); the destination received 1728428790 lamports
+   [after restart] 72s: finalized slots 883 -> 1071 (261e-2 per second), not yet final 0 slot(s), 6 validators up, 35214 kbit/s sent per validator, CPU 175% of one core in all
+== settling (no load): do all validators reach the same finalized slot?
+   all within 2 slots of each other: yes, after 0s (lowest 1071, highest 1072)
+== end
+   finalized slots: 1072 1072 1072 1072 1072 1072 
+   epoch 0, key period 2
+   v1: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v2: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v3: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v4: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v5: 0 votes rejected, 0 bans, 0 panics, 2 journal reads, 5 key table restores
+   v6: 0 votes rejected, 0 bans, 0 panics, 2 journal reads, 5 key table restores

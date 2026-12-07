@@ -147,12 +147,33 @@ It signs N Falcon transfers of distinct amounts to a fresh account and sends
 them over T RPC connections without preflight, then reports the signing rate,
 the send rate and how many landed and finalized. Nothing else may send
 transactions during the run, because the landed count is the chain's
-transaction counter. Recorded so far: 300 transfers on 4 connections to one
-validator in a dev build, all landed and finalized. That says nothing about
-capacity.
+transaction counter. `--tps RATE` paces the sends; without it the run measures
+how much a node drops more than what the chain can take.
+
+Recorded (release build, one machine, see `results/`): one validator, 20,000
+transfers all landed, 200,000 sent in a burst, 181,083 landed. Eight
+validators (`pq-cluster/stress.sh`): 1,000 and 2,000 per second for 20 seconds
+all landed and finalized; at 3,000 to 5,000 per second 18 to 41% never reached
+a block. Every validator shares one CPU in these runs, so they say little
+about capacity.
+
+## Several validators
+
+`pq-cluster/README.md` describes the scripts. On one machine:
+
+```bash
+BIN=/path/to/release ./pq-cluster/local-test.sh 5 /tmp/pq-cluster 50000
+BIN=/path/to/release ./pq-cluster/stress.sh 8 /tmp/pq-stress
+```
+
+Not run across machines.
 
 No test or build has been run from this repository's commits. The figures are
-from the working tree the commits were made from.
+from the working tree the commits were made from. After the last change (no
+Ed25519 for vote program transactions) the wallet and `agave-pq-auth` unit
+tests and the three demos were rerun; the cluster tests were not, because
+they build with the test-only Ed25519 allowance, under which that change has
+no effect.
 
 ## Inherited tests that fail or are ignored
 

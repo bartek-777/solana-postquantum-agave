@@ -1,0 +1,24 @@
+Rehearsals of the multi-machine scripts (agave-pq/pq-cluster) on ONE machine, 2026-12-07.
+Release build. Several real agave-validator processes on 127.0.0.1 with separate ports and ledgers,
+started from a genesis made by solana-genesis out of each validator's exported key accounts.
+Key periods of 512 slots, epochs of 256 slots. Apple M4 Max, 16 cores, shared by all processes and
+the load generator. Not run across machines.
+
+3 validators, 5,000 transfers unpaced through validator 3:
+  all 3 finalized slot 20 after 19 s; 3 nodes in gossip
+  landed 4,855 of 5,000 in 1.47 s; finalized 4,855; no rejected votes, bans or panics
+
+5 validators, 50,000 transfers unpaced, then run for 260 s more:
+  landed 12,551 of 50,000 (37,449 dropped on the way in); finalized 12,551
+  all five at finalized slot 1,191 or 1,192 (epoch 4, third key period)
+  each validator installed 12 key tables of the others (4 peers x 3 periods)
+  no rejected votes, bans or panics; validator errors logged: "PohRecorder output channel is full"
+  (back-pressure under load) and one skipped leader window
+
+5 validators, paced load for 20 s:
+  2,000 per second: landed 40,000 of 40,000 in 20.45 s; finalized 40,000; the destination's balance
+    confirms every transfer succeeded
+  5,000 per second: landed 72,990 of 100,000 (3,628 per second); 27,010 dropped on the way in
+
+Genesis key export at the white paper's key period (18,000 slots): 0.94 s (13.5 CPU-seconds),
+7.5 MB file per validator.

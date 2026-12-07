@@ -25,6 +25,7 @@ it is this fork. `git diff v4.4.2..master` shows the whole change.
 | Peer authentication | Ed25519 certificate | Falcon signature over the TLS session's exporter |
 | Gossip and repair | Ed25519 signatures | Falcon-512 signatures, keys distributed by gossip |
 | Vote account | Holds a BLS public key | Holds a tag that is not a key |
+| Curve programs for user transactions | Ed25519, secp256k1 and secp256r1 precompiles, curve syscalls, ZK ElGamal proof program | Precompiles removed, syscalls refuse, proof programs not built in |
 
 No elliptic-curve key is created for a node, a vote account or a stake account,
 and no elliptic-curve signature decides anything in consensus, block
@@ -38,7 +39,8 @@ propagation or transaction processing. What still uses a curve is listed under
 | [docs/postquantum/design.md](docs/postquantum/design.md) | Formats, rules and constants of every component, and where each departs from the paper |
 | [docs/postquantum/changes.md](docs/postquantum/changes.md) | What changed relative to `v4.4.2`, crate by crate |
 | [docs/postquantum/testing.md](docs/postquantum/testing.md) | How to build, run the demos and run the tests; which inherited tests fail and why |
-| [docs/postquantum/results/](docs/postquantum/results/) | Captured output of the demos, the benchmark and the cluster tests |
+| [docs/postquantum/results/](docs/postquantum/results/) | Captured output of the demos, the benchmark, the cluster tests and the load and stress runs |
+| [pq-cluster/README.md](pq-cluster/README.md) | Scripts to make a genesis and start validators on several machines, and a stress run on one |
 
 ## Conformance to the white paper
 
@@ -81,15 +83,28 @@ pq-wallet/demo.sh /tmp/agave-pq-target/debug /tmp/pq-demo --alpenglow
 
 `pq-wallet/build.sh` is `cargo` with the settings a macOS build needs; see
 [docs/postquantum/testing.md](docs/postquantum/testing.md). The validator must
-run with `--alpenglow`: TowerBFT votes are Ed25519 transactions and cannot be
-made by a Falcon identity.
+run with `--alpenglow`: TowerBFT votes are Ed25519 transactions, and this fork
+accepts no Ed25519 signature on any transaction.
 
 ## Known limits
 
-- **Prototype quality.** Dev builds only. No throughput or large-cluster
-  measurement; `pq-wallet bench-transfers` is a first load generator and has
-  only sent 300 transfers to one validator. The largest cluster run is 4 validators and one
-  non-voting node in one process.
+- **Prototype quality, one machine.** Everything was run on one computer. The
+  largest run is 8 validator processes sharing its CPU: 2,000 Falcon transfers
+  per second all landed and finalized in 20-second runs, 2 to 8% were dropped
+  on the way in during one-minute runs, and above 3,000 per second 18 to 41%
+  were dropped; the cause is not investigated. The chain kept finalizing with
+  one and two of eight validators stopped and after they came back. The
+  scripts for several machines (`pq-cluster/`) have not been run across
+  machines.
+- **Signing the same payment twice gives two transactions.** Falcon signatures
+  are randomized and the signature is part of the message, so a wallet that
+  signs again on a retry pays twice. Resend the same bytes. Nobody else can
+  produce a second signature: the decoder accepts one encoding only.
+- **Two signers at most** fit in a 4,096-byte transaction, because each brings
+  its 897-byte public key.
+- **Programs that need the curve** (for example Token-2022 confidential
+  transfers, or a program that checks an Ed25519 signature through the
+  precompile) do not work.
 - **Not compatible** with stock Solana tooling. The CLI, faucet, program deploy
   and web wallets cannot sign for this chain. `pq-wallet` covers transfers and
   the operator commands.

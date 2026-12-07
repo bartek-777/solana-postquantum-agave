@@ -1,0 +1,21 @@
+Load runs, 2026-12-07. Release build (thin LTO), ONE validator (solana-test-validator --alpenglow) and
+the load generator on the same machine (Apple M4 Max, 16 cores). Falcon-512 transfers of 1,830 bytes,
+all from one funded account to one destination, sent over 16 RPC connections without preflight.
+Tool: pq-wallet bench-transfers; run by a small wrapper script that is not in the repository.
+
+20,000 transfers:
+  signed in 0.26 s (75,950 per second on 16 threads)
+  sent in 0.29 s (70,065 per second), 0 refused by the RPC
+  landed 20,000 of 20,000 in 0.51 s from the first send: 39,408 transactions per second
+  finalized: 20,000; the destination received 200,010,000 of 200,010,000 lamports: every transfer succeeded
+
+200,000 transfers:
+  signed in 2.62 s (76,366 per second on 16 threads)
+  sent in 2.78 s (71,941 per second), 0 refused by the RPC
+  landed 181,083 of 200,000 in 6.72 s from the first send: 26,943 transactions per second
+  finalized: 181,083; 18,917 never reached a block (dropped on the way in; not investigated)
+
+What this is not: a cluster figure. There is one validator, so no block travels over a network, no
+other validator replays or votes, and client and validator share the CPU. Every transfer debits the
+same account, so execution is serial. It shows that the Falcon transaction path (ingest, signature
+check, execution, finality) holds tens of thousands of transactions per second on one machine.

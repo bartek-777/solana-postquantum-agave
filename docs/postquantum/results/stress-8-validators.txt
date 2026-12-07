@@ -1,0 +1,58 @@
+== 8 validators, key periods of 18000 slots, epochs of 512 slots, genesis BJ7Jhk9PrK7W71Bjfj43rw9tiVq6sJkrpe7xNvSpmoZA
+== all 8 validators finalized slot 20
+== idle
+   [idle] 20s: finalized slots 21 -> 72 (255e-2 per second), not yet final 0 slot(s), 8 validators up, 5182 kbit/s sent per validator, CPU 255% of one core in all
+== load ramp through validator 2
+   1000 transfers per second for 20s:
+      landed 20000 of 20000 in 20.58 s from the first send: 972 transactions per second
+      finalized: 20000 of them, 0.12 s after the last one landed
+      the destination received 200010000 of 200010000 lamports: every transfer succeeded
+   [1000/s] 22s: finalized slots 73 -> 127 (245e-2 per second), not yet final 0 slot(s), 8 validators up, 39796 kbit/s sent per validator, CPU 300% of one core in all
+   2000 transfers per second for 20s:
+      landed 40000 of 40000 in 20.24 s from the first send: 1976 transactions per second
+      finalized: 40000 of them, 0.01 s after the last one landed
+      the destination received 800020000 of 800020000 lamports: every transfer succeeded
+   [2000/s] 22s: finalized slots 128 -> 183 (250e-2 per second), not yet final 0 slot(s), 8 validators up, 74097 kbit/s sent per validator, CPU 498% of one core in all
+   3000 transfers per second for 20s:
+      landed 38377 of 60000 in 22.34 s from the first send: 1718 transactions per second
+      finalized: 38377 of them, 8.05 s after the last one landed
+      21623 transfers never reached a block (dropped on the way in); the destination received 1099028238 lamports
+   [3000/s] 33s: finalized slots 183 -> 256 (221e-2 per second), not yet final 0 slot(s), 8 validators up, 64223 kbit/s sent per validator, CPU 200% of one core in all
+   4000 transfers per second for 20s:
+      landed 65816 of 80000 in 20.48 s from the first send: 3214 transactions per second
+      finalized: 65816 of them, 8.09 s after the last one landed
+      14184 transfers never reached a block (dropped on the way in); the destination received 2651237441 lamports
+   [4000/s] 32s: finalized slots 257 -> 336 (246e-2 per second), not yet final 0 slot(s), 8 validators up, 100364 kbit/s sent per validator, CPU 159% of one core in all
+   5000 transfers per second for 20s:
+      landed 59357 of 100000 in 20.24 s from the first send: 2933 transactions per second
+      finalized: 59357 of them, 8.26 s after the last one landed
+      40643 transfers never reached a block (dropped on the way in); the destination received 2941264039 lamports
+   [5000/s] 33s: finalized slots 337 -> 417 (242e-2 per second), not yet final 2 slot(s), 8 validators up, 113199 kbit/s sent per validator, CPU 229% of one core in all
+== one validator stopped (validator 8), load 1000 per second
+      landed 19932 of 20000 in 20.35 s from the first send: 979 transactions per second
+      finalized: 19932 of them, 8.10 s after the last one landed
+      68 transfers never reached a block (dropped on the way in); the destination received 199904485 lamports
+   [1 down] 30s: finalized slots 420 -> 496 (253e-2 per second), not yet final 0 slot(s), 7 validators up, 28491 kbit/s sent per validator, CPU 157% of one core in all
+== two validators stopped (8 and 7), load 1000 per second
+      landed 16509 of 20000 in 20.23 s from the first send: 816 transactions per second
+      finalized: 16509 of them, 8.12 s after the last one landed
+      3491 transfers never reached a block (dropped on the way in); the destination received 165535019 lamports
+   [2 down] 30s: finalized slots 497 -> 627 (433e-2 per second), not yet final 1 slot(s), 6 validators up, 22760 kbit/s sent per validator, CPU 142% of one core in all
+== both restarted
+   validator 7 back and finalizing slot 669 after 23s
+   validator 8 back and finalizing slot 669 after 23s
+      landed 19975 of 20000 in 20.13 s from the first send: 992 transactions per second
+      finalized: 19975 of them, 8.08 s after the last one landed
+      25 transfers never reached a block (dropped on the way in); the destination received 199770818 lamports
+   [after restart] 29s: finalized slots 731 -> 880 (513e-2 per second), not yet final 0 slot(s), 8 validators up, 36470 kbit/s sent per validator, CPU 238% of one core in all
+== end
+   finalized slots: 881 881 881 881 881 881 881 881 
+   epoch 1, key period 0
+   v1: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v2: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v3: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v4: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v5: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v6: 0 votes rejected, 0 bans, 0 panics, 1 journal reads, 0 key table restores
+   v7: 0 votes rejected, 0 bans, 0 panics, 2 journal reads, 0 key table restores
+   v8: 0 votes rejected, 0 bans, 0 panics, 2 journal reads, 0 key table restores

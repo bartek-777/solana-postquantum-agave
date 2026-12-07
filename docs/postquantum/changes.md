@@ -34,7 +34,10 @@ locked as optional dependencies of `ml-kem` and are not compiled.
 | `entry` | Block replay checks the Falcon witness |
 | `runtime` (`bank.rs`) | `Bank::verify_transaction` checks the Falcon witness |
 | `rpc` | Send and simulate paths check the witness on the wire bytes. New methods `getFinalizationProof` and `getEquivocationProofs` |
-| `builtins`, `builtins-default-costs` | Register the witness and key registry built-ins |
+| `builtins`, `builtins-default-costs` | Register the witness and key registry built-ins; the ZK Token and ZK ElGamal proof programs are no longer built in |
+| `precompiles` | No Ed25519, secp256k1 or secp256r1 precompile |
+| `syscalls` | The curve syscalls are registered as functions that return `EllipticCurveNotAvailable` |
+| `pq-auth` | No Ed25519 exemption for transactions with a single vote program instruction (they were verified with the account address as an Ed25519 key) |
 
 ### Consensus
 
@@ -74,6 +77,9 @@ locked as optional dependencies of `ml-kem` and are not compiled.
 |---|---|
 | `local-cluster` | Eleven new Alpenglow cluster tests; inherited ones run with Falcon identities; enables `pq-auth`'s `legacy-ed25519-for-tests` feature |
 | `test-validator` | Falcon identity, vote and stake keys; Ax key accounts at genesis; optional offline second validator |
+| `genesis` | Under `--alpenglow`: embeds the SPL and core BPF programs, takes no BLS key, reads validators' Ax key accounts from files made by `pq-wallet genesis-keys` |
+| `validator` | `--advertised-ip` for `agave-validator` |
+| `pq-cluster/` | Scripts: `make-validator.sh`, `make-genesis.sh`, `start-validator.sh`, `local-test.sh`, `stress.sh`, `build.sh` |
 
 ## Upstream behaviour that is switched off
 
@@ -90,6 +96,8 @@ Each is a constant, so it can be turned back on to compare.
 | `VOTE_ATTESTATIONS` | `runtime/src/validated_reward_certificate.rs` | `true` |
 | `AGGREGATE_SIGNATURES_ACCEPTED` | `bls-cert-verify/src/cert_verify.rs` | `false` |
 | `ACCEPT_BLS_CERTIFICATES` | `bls-sigverify/src/bls_sigverifier.rs` | `false` |
+| `ELLIPTIC_CURVE_PRECOMPILES` | `precompiles/src/lib.rs` | `false` |
+| `ELLIPTIC_CURVE_SYSCALLS` | `syscalls/src/lib.rs` | `false` |
 
 ## What is left
 
@@ -102,9 +110,11 @@ Each is a constant, so it can be turned back on to compare.
   `block_user_agent`.
 - Commit key roots from inside the validator for validators that rarely lead.
 - Nodes reporting equivocation proofs on their own.
-- A release build, throughput measurement (`pq-wallet bench-transfers` is a
-  first load generator; it sends through RPC), and a multi-machine genesis and
-  launch path. `solana-genesis` does not create a validator's Ax key accounts.
+- A run across machines. The genesis and launch scripts exist (`pq-cluster/`)
+  and are rehearsed on one machine only. Find out why transfers are dropped on
+  the way in above about 3,000 per second.
+- Identify a transaction by its message without the signature, so that
+  signing the same payment twice cannot execute twice.
 - Lower the key table chunk rate: chunks are 1,696 bytes per peer and slot
   against the paper's 298.
 - Measurements: Rotor's data bandwidth, Rotor and gossip at scale, fragment
