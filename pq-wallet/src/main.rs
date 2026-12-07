@@ -514,6 +514,154 @@ fn register_validator(
     println!("registered; start the validator with these key files");
 }
 
+/// Load generator: signs `count` Falcon transfers and sends them over
+/// `threads` connections, then reports how many landed and how fast.
+///
+/// The transfers go from the given key to a fresh account (funded first so
+/// that it exists) and differ in their amount, 1 to `count` lamports, so
+/// each is a distinct transaction. They are sent through the node's RPC
+/// without preflight, which forwards them to the leader. The landed count
+/// is the chain's transaction counter; nothing else may send transactions
+/// during the run.
+fn bench_transfers(url: &str, keyfile: &str, count: usize, threads: usize) {
+    use {
+        solana_rpc_client::rpc_client::RpcClient,
+        solana_rpc_client_api::request::RpcRequest,
+        std::{
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc,
+            },
+            time::Instant,
+        },
+    };
+    let keypair = Arc::new(load_keypair(keyfile));
+    let destination = FalconKeypair::generate(&mut OsRng).address();
+    let threads = threads.clamp(1, 64);
+    // The destination must exist with a rent-exempt balance.
+    let fund = solana_system_interface::instruction::transfer(
+        &keypair.address(),
+        &destination,
+        rent_exempt_minimum(url, 0).max(1_000_000),
+    );
+    send_and_confirm(
+        url,
+        &build_signed_transaction(&keypair, &[fund], latest_blockhash(url), false),
+        false,
+    );
+    let transaction_count = |commitment: &str| {
+        rpc(url, "getTransactionCount", json!([{"commitment": commitment}]))["result"]
+            .as_u64()
+            .unwrap_or_else(|| die("getTransactionCount failed"))
+    };
+
+    // Sign everything first: signing is the client's cost, not the chain's.
+    let blockhash = latest_blockhash(url);
+    let started = Instant::now();
+    let next = Arc::new(AtomicUsize::new(0));
+    let signed: Vec<Vec<u8>> = {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let (keypair, next, blockhash) = (keypair.clone(), next.clone(), blockhash.clone());
+                std::thread::spawn(move || {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= count {
+                            return out;
+                        }
+                        let transfer = solana_system_interface::instruction::transfer(
+                            &keypair.address(),
+                            &destination,
+                            i as u64 + 1,
+                        );
+                        out.push(build_signed_transaction(
+                            &keypair,
+                            &[transfer],
+                            blockhash.clone(),
+                            false,
+                        ));
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
+    };
+    let signing = started.elapsed().as_secs_f64();
+    println!(
+        "signed {count} transfers of {} bytes in {signing:.2} s ({:.0} per second on {threads} \
+         threads)",
+        signed[0].len(),
+        count as f64 / signing
+    );
+
+    let before = transaction_count("processed");
+    let signed = Arc::new(signed);
+    let next = Arc::new(AtomicUsize::new(0));
+    let refused = Arc::new(AtomicUsize::new(0));
+    let started = Instant::now();
+    let workers: Vec<_> = (0..threads)
+        .map(|_| {
+            let (signed, next, refused, url) =
+                (signed.clone(), next.clone(), refused.clone(), url.to_string());
+            std::thread::spawn(move || {
+                let client = RpcClient::new(url);
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(wire) = signed.get(i) else {
+                        return;
+                    };
+                    let sent: Result<String, _> = client.send(
+                        RpcRequest::SendTransaction,
+                        json!([BASE64_STANDARD.encode(wire), {
+                            "encoding": "base64",
+                            "skipPreflight": true,
+                            "maxRetries": 0,
+                        }]),
+                    );
+                    if sent.is_err() {
+                        refused.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let sending = started.elapsed().as_secs_f64();
+    println!(
+        "sent in {sending:.2} s ({:.0} per second), {} refused by the RPC",
+        count as f64 / sending,
+        refused.load(Ordering::Relaxed)
+    );
+
+    // Wait until the counter stops moving.
+    let (mut landed, mut last_change, mut landed_at) = (0u64, Instant::now(), sending);
+    while landed < count as u64 && last_change.elapsed() < Duration::from_secs(8) {
+        sleep(Duration::from_millis(100));
+        let now = transaction_count("processed").saturating_sub(before);
+        if now != landed {
+            landed = now;
+            last_change = Instant::now();
+            landed_at = started.elapsed().as_secs_f64();
+        }
+    }
+    println!(
+        "landed {landed} of {count} in {landed_at:.2} s from the first send: {:.0} transactions \
+         per second",
+        landed as f64 / landed_at
+    );
+    let finalized_deadline = Instant::now() + Duration::from_secs(20);
+    while transaction_count("finalized") < before + landed && Instant::now() < finalized_deadline {
+        sleep(Duration::from_millis(200));
+    }
+    println!(
+        "finalized: {} of them",
+        transaction_count("finalized").saturating_sub(before).min(landed)
+    );
+}
+
 /// Fetches the equivocation proofs a node holds and checks each one against
 /// the accused validator's on-chain key root (white paper v1.2, definition
 /// 53). As with `verify-finality`, the key roots are read from the same
@@ -823,7 +971,10 @@ fn main() {
         let mut skip = false;
         for a in &args {
             if skip { skip = false; continue; }
-            if ["--url", "--period", "--slot", "--out", "--proof-file", "--stake", "--vote-lamports"]
+            if [
+                "--url", "--period", "--slot", "--out", "--proof-file", "--stake", "--vote-lamports",
+                "--count", "--threads",
+            ]
                 .contains(&a.as_str())
             {
                 skip = true;
@@ -947,6 +1098,17 @@ fn main() {
             let vote_lamports = lamports("--vote-lamports").unwrap_or(50_000_000_000);
             register_validator(&url, identity, vote, stake, stake_lamports, vote_lamports);
         }
+        Some("bench-transfers") => {
+            let Some(keyfile) = positional.get(1) else {
+                die("usage: bench-transfers <keyfile> [--count N] [--threads T] [--url URL]")
+            };
+            let number = |name: &str, default: usize| {
+                option(name)
+                    .map(|v| v.parse::<usize>().unwrap_or_else(|_| die("bad number")))
+                    .unwrap_or(default)
+            };
+            bench_transfers(&url, keyfile, number("--count", 1_000), number("--threads", 8));
+        }
         Some("slashing-ledger") => print_slashing_ledger(&url),
         Some("stake-of") => {
             let vote = positional.get(1).unwrap_or_else(|| die("usage: stake-of <vote-keypair.json>"));
@@ -955,7 +1117,8 @@ fn main() {
         _ => die(
             "commands: keygen, node-keygen, address, genesis-account, balance, transfer, \
              verify-finality, verify-equivocation, commit-key-root, make-equivocation, \
-             report-equivocation, slashing-ledger, stake-of, register-validator",
+             report-equivocation, slashing-ledger, stake-of, register-validator, \
+             bench-transfers",
         ),
     }
     let _ = SCHEME_FALCON_512;

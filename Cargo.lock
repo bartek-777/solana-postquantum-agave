@@ -297,6 +297,8 @@ dependencies = [
  "solana-keypair",
  "solana-message",
  "solana-pubkey 4.3.0",
+ "solana-rpc-client",
+ "solana-rpc-client-api",
  "solana-signature",
  "solana-signer",
  "solana-stake-interface",
