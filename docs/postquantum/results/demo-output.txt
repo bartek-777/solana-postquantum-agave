@@ -1,0 +1,40 @@
+== 1. Falcon-512 keys; the address is the SHA-256 hash of the public key
+alice: GQdvn9jBVuxMGDStfjyetP7oTpYCsSPBNqBC94xKWHWU
+bob:   GspkiBxgbuAgvkyWyvZPNDUQs5bbNeRNsxWqyFpqoL9p
+== 2. Start the forked validator, with alice funded at genesis
+{"jsonrpc":"2.0","result":{"feature-set":2681577653,"solana-core":"4.4.2"},"id":1}
+
+alice balance: 500000000000000000 lamports
+bob balance:   0 lamports
+== 3. Falcon-signed transfer, alice -> bob, 2.5 SOL
+transaction size: 1830 bytes (Falcon-512 signature: 666, public key: 897)
+sent: 5wTU8q2aN3UGC8Eee9Ey9ERYciuR2WYw9LDN7EDnEKHmTtkxUwXnGgQ19uFURPkc4UckD7DaGxj83Y9TXLjhbL1E
+CONFIRMED in slot 2
+exit code: 0
+alice balance: 499999997499995000 lamports
+bob balance:   2500000000 lamports
+== 4. Bob can spend what he received (second Falcon key)
+transaction size: 1830 bytes (Falcon-512 signature: 666, public key: 897)
+sent: 5BedfNWaqkr4H6eZGrzM2twPQMT5ELToUC9KtjdV6LQGqMe9xkMhTai8FwwNgSbrDjZ1BvhaNdw7KHrveuwwJLMT
+CONFIRMED in slot 3
+exit code: 0
+bob balance:   1499995000 lamports
+== 5. Tampered Falcon signature, checked by RPC preflight
+transaction size: 1830 bytes (Falcon-512 signature: 666, public key: 897)
+REJECTED by RPC: Transaction simulation failed: Transaction did not pass signature verification
+exit code: 2
+== 6. Tampered Falcon signature sent past preflight, straight to the block producer
+transaction size: 1830 bytes (Falcon-512 signature: 666, public key: 897)
+sent: 2eZqAYHcdNepb3bvziUALr5LjJCHwrpaZamE65ABotX2oJ5BMFuAPbfGEpbDH8x1A19c12VYDsfyriCFKawnkpHt
+NOT LANDED: the transaction never appeared in a block
+exit code: 4
+== 7. Ordinary Ed25519 transaction from the stock Solana CLI (funded faucet key)
+faucet balance: 1000000 SOL
+Error: RPC response error -32002: Transaction simulation failed: Transaction did not pass signature verification; 
+exit code: 1
+== 8. The chain keeps finalizing (validator votes still use Ed25519 in this milestone)
+processed slot: {"jsonrpc":"2.0","result":45,"id":1}
+
+finalized slot: {"jsonrpc":"2.0","result":14,"id":1}
+
+final bob balance: 1499995000 lamports

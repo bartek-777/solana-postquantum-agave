@@ -1,0 +1,360 @@
+# Alpenglow cluster tests on the BLS-free code (2026-12-05)
+
+## Run A: ten tests requested; seven passed, then the run hit 'gossip_addr bind_to port 6463: Address already in use' (a port collision on this machine) and was stopped
+alpenglow_ax honest finalized slots after 45s: [0, 0]
+ax votes accepted=873 rejected=1440 honest_finalized_slot=0 certificates_ignored=0
+test test_alpenglow_ax_no_finality_without_enough_valid_votes ... ok
+ax votes accepted=1146 rejected=291
+test test_alpenglow_ax_rejects_mis_keyed_validator ... ok
+alpenglow_key_rotation finalized slot 140 after 45.402485166s
+key rotation: tables_installed=60 votes_accepted_after_first_period=2368 votes_rejected=0 key_messages_rejected=0
+test test_alpenglow_ax_key_rotation ... ok
+block production (leader slots, finalized blocks): mis_keyed_leader=(36, 0) other_leaders=(93, 93)
+test test_alpenglow_block_needs_leader_commitment ... ok
+test test_restart_node_alpenglow ... ok
+alpenglow_key_rotation finalized slot 104 after 16.659702416s
+key rotation with one validator withholding keys: tables_installed=36 votes_accepted_after_first_period=1114 votes_rejected=382
+test test_alpenglow_ax_key_rotation_withheld_keys ... ok
+test test_alpenglow_4_1_offline ... ok
+
+## Run B: the three tests run A did not reach, same code
+ax votes accepted=2285 rejected=0
+test test_alpenglow_ax_votes_verify ... ok
+test test_alpenglow_4 ... ok
+test test_alpenglow_1 ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 61 filtered out; finished in 169.31s
+
+## Vote and key message sizes on the wire (unit tests)
+Notarize / NotarizeFallback vote: 1005 bytes; Skip / SkipFallback / Finalize vote: 45 bytes
+Key announcement: 996 bytes; key chunk: 1016 bytes (4,096-slot key period)
+
+## Unit suites
+agave-ax-sig 21/21, pq-wallet 5/5, agave-votor-messages 9/9
+agave-bls-sigverify 26 pass, 4 fail (they expect a vote with a bad BLS signature to be rejected; votes no longer carry one)
+agave-votor 132 pass, 21 fail (written for BLS aggregates, certificate exchange, or ParentReady from weak certs)
+
+Earlier baselines (rules switched off) are in KNOWHOW.md.
+
+=== 2026-12-06: after milestone 9 (key roots on chain, 18,000-slot key epochs) ===
+--- key rotation tests (32-slot key periods), one run, 147 s ---
+key roots: recorded=52 trusted_by_verifiers=60 chunks_before_root=0
+key rotation: tables_installed=60 votes_accepted_after_first_period=2312 votes_rejected=0 key_messages_rejected=0
+test test_alpenglow_ax_key_rotation ... ok
+key roots: recorded=72 trusted_by_verifiers=96 chunks_before_root=0
+key rotation with one validator withholding keys: tables_installed=27 votes_accepted_after_first_period=924 votes_rejected=369
+test test_alpenglow_ax_key_rotation_withheld_keys ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 62 filtered out; finished in 147.24s
+--- other cluster tests at the default 18,000-slot key period, one run, 856 s ---
+test test_alpenglow_4_1_offline ... ok
+test test_alpenglow_ax_votes_verify ... ok
+test test_alpenglow_4 ... ok
+test test_alpenglow_block_needs_leader_commitment ... ok
+test test_alpenglow_ax_no_finality_without_enough_valid_votes ... ok
+test test_alpenglow_ax_rejects_mis_keyed_validator ... ok
+test test_alpenglow_1 ... ok
+test test_alpenglow_basic_equivocation ... FAILED
+test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 855.51s
+test_alpenglow_basic_equivocation: first time this test was run on the fork. The 10%-stake validator
+connects late, finalizes slots 40-41 from live votes, then stands still: it cannot learn finality for
+the slots it missed because certificates are neither exchanged nor carried in blocks (milestones 3, 7).
+Needs the paper's finalization proofs (5.7). Not caused by milestone 9.
+--- restart test, separate run ---
+test test_restart_node_alpenglow ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 27.50s
+--- end-to-end demo with --alpenglow on the rebuilt validator: exit 0, finalized slot = processed slot ---
+
+=== 2026-12-06: after milestone 10 (vote window follows observed finality and stake) ===
+--- run 1 (stopped early by a leftover watchdog timer of mine; no test failed) ---
+test test_alpenglow_ax_key_rotation ... ok
+test test_alpenglow_ax_no_finality_without_enough_valid_votes ... ok
+test test_alpenglow_block_needs_leader_commitment ... ok
+test test_restart_node_alpenglow ... ok
+test test_alpenglow_lagging_validator_catches_up ... ok
+--- run 2, the six tests run 1 did not reach, 473 s ---
+key roots: recorded=16 trusted_by_verifiers=36 chunks_before_root=0
+key rotation with one validator withholding keys: tables_installed=27 votes_accepted_after_first_period=909 votes_rejected=366
+test test_alpenglow_ax_key_rotation_withheld_keys ... ok
+test test_alpenglow_1 ... ok
+test test_alpenglow_4 ... ok
+test test_alpenglow_ax_rejects_mis_keyed_validator ... ok
+test test_alpenglow_ax_votes_verify ... ok
+test test_alpenglow_4_1_offline ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 59 filtered out; finished in 473.42s
+test_alpenglow_basic_equivocation (with unstaked listener): still fails, see KNOWHOW.md milestone 10.
+agave-bls-sigverify unit tests: 26 pass, 4 fail (the legacy BLS-rejection tests, by design).
+demo with --alpenglow on the rebuilt validator: exit 0.
+
+=== 2026-12-06: after milestone 11 (non-voting nodes follow finality; external finalization proofs) ===
+--- all thirteen Alpenglow cluster tests in one run, 1,013 s ---
+test test_alpenglow_4_1_offline ... ok
+test test_alpenglow_1 ... ok
+test test_alpenglow_ax_no_finality_without_enough_valid_votes ... ok
+test test_alpenglow_lagging_validator_catches_up ... ok
+test test_alpenglow_4 ... ok
+test test_alpenglow_finalization_proof ... ok
+test test_alpenglow_basic_equivocation ... ok
+test test_alpenglow_ax_rejects_mis_keyed_validator ... ok
+key rotation: tables_installed=60 votes_accepted_after_first_period=2346 votes_rejected=0 key_messages_rejected=0
+test test_alpenglow_ax_key_rotation ... ok
+key rotation with one validator withholding keys: tables_installed=36 votes_accepted_after_first_period=1105 votes_rejected=381
+test test_alpenglow_ax_key_rotation_withheld_keys ... ok
+test test_restart_node_alpenglow ... ok
+test test_alpenglow_ax_votes_verify ... ok
+test test_alpenglow_block_needs_leader_commitment ... ok
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out; finished in 1012.93s
+finalization proof from voting node 5eUm8K9YiCqAxtyZgmmN1NGhmD3D2C9Azp2Za7nxwhiN: slot 80 key period 2 notarization stake 75% votes 3+3
+finalization proof from voting node GhFJh9xhWQULf6W1WJLNTViiTWEs4wAj3FevZ616wxL2: slot 80 key period 2 notarization stake 75% votes 3+3
+finalization proof from voting node 2iXtA8oeZqUU5pofxK971TCEvFGfems2AcDRaZHKD2pQ: slot 80 key period 2 notarization stake 75% votes 3+3
+finalization proof from voting node HqznL4EpJTbWZmqqetb4sJPftBUN1s6uNdQURBAfAsBr: slot 80 key period 2 notarization stake 100% votes 4+0
+finalization proof from non-voting node BuyhzLU2g7gPGcByfDfzdmEXD3fUcrX78HKrQDXQJuQR: slot 80 key period 2 notarization stake 75% votes 3+3
+agave-bls-sigverify unit tests: 26 pass, 4 fail (legacy BLS-rejection tests, by design).
+agave-ax-sig 30, agave-votor-messages 11, solana-runtime ax_keys 2: all pass.
+demo with --alpenglow: exit 0; steps 9-10 verify a finalization proof with the wallet and refuse a tampered one.
+
+=== 2026-12-06: after milestone 12 (ML-KEM-768 key exchange, AES-256-GCM only, on every QUIC channel) ===
+--- all thirteen Alpenglow cluster tests in one run, 1,023 s ---
+test test_alpenglow_4 ... ok
+test test_alpenglow_basic_equivocation ... ok
+test test_alpenglow_ax_votes_verify ... ok
+test test_alpenglow_lagging_validator_catches_up ... ok
+test test_alpenglow_block_needs_leader_commitment ... ok
+test test_alpenglow_ax_no_finality_without_enough_valid_votes ... ok
+test test_alpenglow_1 ... ok
+test test_alpenglow_ax_rejects_mis_keyed_validator ... ok
+test test_alpenglow_finalization_proof ... ok
+test test_alpenglow_4_1_offline ... ok
+key rotation with one validator withholding keys: tables_installed=27 votes_accepted_after_first_period=1170 votes_rejected=341
+test test_alpenglow_ax_key_rotation_withheld_keys ... ok
+test test_restart_node_alpenglow ... ok
+key rotation: tables_installed=60 votes_accepted_after_first_period=2399 votes_rejected=0 key_messages_rejected=0
+test test_alpenglow_ax_key_rotation ... ok
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out; finished in 1023.38s
+solana-tls-utils 8 tests pass; agave-votor-transport 30 tests pass (real QUIC handshakes; X25519 peer and no-AES-256 peer refused).
+solana-streamer QUIC tests (filter "quic"): 32 pass, 1 fails: test_simple_qos_banned_pubkey_rejected_across_source_ip
+  cannot bind 127.0.0.2 on macOS ("Can't assign requested address"); its first connection, from 127.0.0.1, succeeded. Not related to the change.
+demo with --alpenglow on the rebuilt validator: exit 0 (transfers confirmed through the QUIC ingest path, finalization proof verified).
+
+=== 2026-12-06: after milestone 13 (Falcon-512 channel proofs on vote connections) ===
+--- all thirteen Alpenglow cluster tests in one run, 1,074 s ---
+test test_alpenglow_block_needs_leader_commitment ... ok
+test test_restart_node_alpenglow ... ok
+test test_alpenglow_4_1_offline ... ok
+test test_alpenglow_basic_equivocation ... ok
+key rotation: tables_installed=60 votes_accepted_after_first_period=2335 votes_rejected=0 key_messages_rejected=0
+test test_alpenglow_ax_key_rotation ... ok
+channel proofs: verified=16 rejected=1
+test test_alpenglow_finalization_proof ... FAILED
+test test_alpenglow_1 ... ok
+test test_alpenglow_lagging_validator_catches_up ... ok
+test test_alpenglow_ax_rejects_mis_keyed_validator ... ok
+test test_alpenglow_ax_no_finality_without_enough_valid_votes ... ok
+test test_alpenglow_4 ... ok
+test test_alpenglow_ax_votes_verify ... ok
+key rotation with one validator withholding keys: tables_installed=27 votes_accepted_after_first_period=916 votes_rejected=354
+test test_alpenglow_ax_key_rotation_withheld_keys ... ok
+test result: FAILED. 12 passed; 1 failed; 0 ignored; 0 measured; 53 filtered out; finished in 1073.71s
+The one failure was my new assertion "rejected == 0": the counter then also counted a connection that timed out
+during cluster start before sending its proof (client log: "Connection attempt ... timed out after 2s"; it reconnected
+and was admitted 80 ms later). Counters now separate wrong proofs from connections that ended before a proof.
+--- rerun after that change: test_alpenglow_finalization_proof and test_alpenglow_4, 165 s ---
+test test_alpenglow_4 ... ok
+channel proofs: verified=16 wrong=0 connections_ended_before_proof=0
+test test_alpenglow_finalization_proof ... ok
+agave-pq-auth 2 tests, agave-votor-transport 31 tests, agave-votor peer-list and voting-service tests (16): all pass.
+demo with --alpenglow on the rebuilt validator: exit 0.
+
+=== 2026-12-06: after milestone 14 (block fragments authenticated by pairwise MAC) ===
+--- solana-turbine unit tests: 49 pass, 0 fail ---
+--- all thirteen Alpenglow cluster tests in one run, 1,061 s ---
+key rotation with one validator withholding keys: tables_installed=27 votes_accepted_after_first_period=1173 votes_rejected=374
+test test_alpenglow_ax_key_rotation_withheld_keys ... ok
+test test_alpenglow_4 ... ok
+test test_alpenglow_ax_no_finality_without_enough_valid_votes ... ok
+test test_alpenglow_ax_rejects_mis_keyed_validator ... ok
+test test_alpenglow_ax_votes_verify ... ok
+test test_alpenglow_lagging_validator_catches_up ... ok
+test test_alpenglow_4_1_offline ... ok
+test test_alpenglow_1 ... ok
+fragments: sent_with_tag=598875 accepted=561953 bad_tag=9973 unknown_sender=11 not_sent_no_key=1163
+test test_alpenglow_finalization_proof ... FAILED
+test test_alpenglow_block_needs_leader_commitment ... ok
+key rotation: tables_installed=60 votes_accepted_after_first_period=2235 votes_rejected=0 key_messages_rejected=0
+test test_alpenglow_ax_key_rotation ... ok
+test test_alpenglow_basic_equivocation ... ok
+test test_restart_node_alpenglow ... ok
+test result: FAILED. 12 passed; 1 failed; 0 ignored; 0 measured; 53 filtered out; finished in 1060.90s
+The one failure is my new assertion that no fragment had a bad tag. The counters were process-wide totals over all
+thirteen tests: 9,973 bad tags of about 600,000 fragments (1.7%), from connections being replaced and from tests
+reusing node identities within one process. Such fragments are dropped and repaired; every functional check passed.
+Run alone, the same test had 0 bad tags (68,019 sent, 67,942 accepted). Afterwards: fragment keys are dropped when
+their connection goes away, and the test measures its own fragments and allows under 1% bad tags.
+demo with --alpenglow on the rebuilt validator: exit 0.
+
+=== 2026-12-06: after milestone 15 (commitment through relays, valid senders, predominant root, equivocation proofs, compact finality proofs, late-joiner keys) ===
+--- all thirteen Alpenglow cluster tests in one run, 1,019 s ---
+test test_alpenglow_ax_no_finality_without_enough_valid_votes ... ok
+test test_alpenglow_4_1_offline ... ok
+test test_restart_node_alpenglow ... ok
+test test_alpenglow_ax_rejects_mis_keyed_validator ... ok
+test test_alpenglow_basic_equivocation ... ok
+test test_alpenglow_1 ... ok
+finalization proof from voting node 2iXtA8oeZqUU5pofxK971TCEvFGfems2AcDRaZHKD2pQ: slot 80 key period 2 Compact { approval_stake: 10000000000, finalize_stake: 30000000000 }: 0 notarization votes, 1 approvals, 3 finalization votes
+finalization proof from voting node GhFJh9xhWQULf6W1WJLNTViiTWEs4wAj3FevZ616wxL2: slot 80 key period 2 Compact { approval_stake: 10000000000, finalize_stake: 30000000000 }: 0 notarization votes, 1 approvals, 3 finalization votes
+finalization proof from voting node HqznL4EpJTbWZmqqetb4sJPftBUN1s6uNdQURBAfAsBr: slot 80 key period 2 Compact { approval_stake: 10000000000, finalize_stake: 30000000000 }: 0 notarization votes, 1 approvals, 3 finalization votes
+finalization proof from voting node 5eUm8K9YiCqAxtyZgmmN1NGhmD3D2C9Azp2Za7nxwhiN: slot 80 key period 2 Compact { approval_stake: 10000000000, finalize_stake: 30000000000 }: 0 notarization votes, 1 approvals, 3 finalization votes
+finalization proof from non-voting node Fo1UpJ5afZgagfxJK9CNQ65iQSsfp9LAtLSY9qCff5Ji: slot 80 key period 2 Compact { approval_stake: 10000000000, finalize_stake: 30000000000 }: 0 notarization votes, 1 approvals, 3 finalization votes
+fragments: sent_with_tag=63583 accepted=63583 bad_tag=0 unknown_sender=771 not_sent_no_key=1714 right_tag_wrong_sender=0
+erasure batches: with_conflicting_roots=0 shreds_dropped_for_minority_root=0
+block commitments: copies_accepted=838 copies_rejected=53 blocks_ready=269 forwarded_as_relay=228 conflicts=0
+channel proofs: verified=16 wrong=0 connections_ended_before_proof=0
+test test_alpenglow_finalization_proof ... ok
+test test_alpenglow_lagging_validator_catches_up ... ok
+key rotation with one validator withholding keys: tables_installed=27 votes_accepted_after_first_period=2211 votes_rejected=327
+test test_alpenglow_ax_key_rotation_withheld_keys ... ok
+test test_alpenglow_block_needs_leader_commitment ... ok
+test test_alpenglow_4 ... ok
+key rotation: tables_installed=60 votes_accepted_after_first_period=3946 votes_rejected=0 key_messages_rejected=0
+test test_alpenglow_ax_key_rotation ... ok
+test test_alpenglow_ax_votes_verify ... ok
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out; finished in 1018.91s
+(fragment and commitment counters are process-wide; the rejected commitment copies come from the test with a mis-keyed validator.)
+unit suites: agave-ax-sig 35, agave-votor-messages 11, agave-votor-transport 32, solana-turbine 51, agave-pq-auth 2,
+  solana-tls-utils 8, solana-runtime ax_keys 2: all pass. agave-bls-sigverify 27 pass / 4 fail (legacy BLS tests).
+  agave-votor 134 pass / 21 fail (the same 21 legacy tests, compared by name), one known hanging test skipped.
+demo with --alpenglow on the rebuilt validator: exit 0; step 11 reports no equivocation proofs.
+
+=== Milestone 16 regression (2026-12-06): ingest identity proofs, key registry program ===
+test test_alpenglow_1 has been running for over 60 seconds
+test test_alpenglow_4 has been running for over 60 seconds
+test test_alpenglow_4_1_offline has been running for over 60 seconds
+test test_alpenglow_ax_key_rotation has been running for over 60 seconds
+test test_alpenglow_ax_key_rotation_withheld_keys has been running for over 60 seconds
+test test_alpenglow_ax_no_finality_without_enough_valid_votes has been running for over 60 seconds
+test test_alpenglow_ax_rejects_mis_keyed_validator has been running for over 60 seconds
+test test_alpenglow_ax_votes_verify has been running for over 60 seconds
+test test_alpenglow_basic_equivocation has been running for over 60 seconds
+test test_alpenglow_block_needs_leader_commitment has been running for over 60 seconds
+test test_alpenglow_finalization_proof has been running for over 60 seconds
+test test_alpenglow_lagging_validator_catches_up has been running for over 60 seconds
+test test_restart_node_alpenglow has been running for over 60 seconds
+test test_alpenglow_ax_votes_verify ... ok
+finalization proof from non-voting node VB4DnJWBxMW33p69WdHRTCdhUByiLWJxmmqHTEQHaVe: slot 80 key period 2 Compact { approval_stake: 10000000000, finalize_stake: 30000000000 }: 0 notarization votes, 1 approvals, 3 finalization votes
+finalization proof from voting node GhFJh9xhWQULf6W1WJLNTViiTWEs4wAj3FevZ616wxL2: slot 80 key period 2 Compact { approval_stake: 10000000000, finalize_stake: 30000000000 }: 0 notarization votes, 1 approvals, 3 finalization votes
+finalization proof from voting node HqznL4EpJTbWZmqqetb4sJPftBUN1s6uNdQURBAfAsBr: slot 80 key period 2 Compact { approval_stake: 10000000000, finalize_stake: 30000000000 }: 0 notarization votes, 1 approvals, 3 finalization votes
+finalization proof from voting node 5eUm8K9YiCqAxtyZgmmN1NGhmD3D2C9Azp2Za7nxwhiN: slot 80 key period 2 Compact { approval_stake: 10000000000, finalize_stake: 30000000000 }: 0 notarization votes, 1 approvals, 3 finalization votes
+finalization proof from voting node 2iXtA8oeZqUU5pofxK971TCEvFGfems2AcDRaZHKD2pQ: slot 80 key period 2 Compact { approval_stake: 10000000000, finalize_stake: 30000000000 }: 0 notarization votes, 1 approvals, 3 finalization votes
+fragments: sent_with_tag=66502 accepted=66502 bad_tag=0 unknown_sender=2141 not_sent_no_key=2205 right_tag_wrong_sender=0
+erasure batches: with_conflicting_roots=0 shreds_dropped_for_minority_root=0
+block commitments: copies_accepted=887 copies_rejected=16 blocks_ready=283 forwarded_as_relay=240 conflicts=0
+channel proofs: verified=16 wrong=0 connections_ended_before_proof=0
+test test_alpenglow_finalization_proof ... ok
+test test_alpenglow_lagging_validator_catches_up ... ok
+test test_alpenglow_block_needs_leader_commitment ... ok
+test test_alpenglow_1 ... ok
+test test_restart_node_alpenglow ... ok
+test test_alpenglow_4 ... ok
+key rotation with one validator withholding keys: tables_installed=36 votes_accepted_after_first_period=1961 votes_rejected=387
+test test_alpenglow_ax_key_rotation_withheld_keys ... ok
+test test_alpenglow_ax_no_finality_without_enough_valid_votes ... ok
+test test_alpenglow_4_1_offline ... ok
+key rotation: tables_installed=60 votes_accepted_after_first_period=3956 votes_rejected=0 key_messages_rejected=0
+test test_alpenglow_ax_key_rotation ... ok
+test test_alpenglow_basic_equivocation ... ok
+test test_alpenglow_ax_rejects_mis_keyed_validator ... ok
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out; finished in 1125.43s
+unit suites: agave-ax-sig 35, agave-votor-messages 11, agave-votor-transport 32, solana-turbine 49, agave-pq-auth 2,
+  solana-tls-utils 8, solana-runtime ax_keys 2: all pass. agave-bls-sigverify 27 pass / 4 fail (legacy BLS tests).
+  solana-streamer quic 33 pass / 1 fail (needs 127.0.0.2, macOS only). agave-votor 134 pass / 21 fail (same 21 legacy tests).
+demo with --alpenglow: exit 0; 4 ingest connections proved their channel key.
+
+=== Milestone 17 regression (2026-12-06): Rotor with partition sampling in place of Turbine ===
+test test_alpenglow_ax_rejects_mis_keyed_validator ... ok
+key rotation: tables_installed=60 votes_accepted_after_first_period=3981 votes_rejected=0 key_messages_rejected=0
+test test_alpenglow_ax_key_rotation ... ok
+test test_restart_node_alpenglow ... ok
+test test_alpenglow_lagging_validator_catches_up ... ok
+test test_alpenglow_ax_votes_verify ... ok
+test test_alpenglow_4_1_offline ... ok
+test test_alpenglow_basic_equivocation ... ok
+test test_alpenglow_ax_no_finality_without_enough_valid_votes ... ok
+fragments: sent_with_tag=56392 accepted=56392 bad_tag=0 unknown_sender=11 not_sent_no_key=2571 right_tag_wrong_sender=0
+erasure batches: with_conflicting_roots=0 shreds_dropped_for_minority_root=0
+rotor: leader_sent_to_relay=91822 leader_sent_to_all_as_relay=171218 relay_sent_to_all=81578 received_not_as_relay=316511
+block commitments: copies_accepted=634 copies_rejected=0 blocks_ready=220 forwarded_as_relay=218 conflicts=0
+channel proofs: verified=16 wrong=0 connections_ended_before_proof=0
+test test_alpenglow_finalization_proof ... ok
+key rotation with one validator withholding keys: tables_installed=36 votes_accepted_after_first_period=2006 votes_rejected=349
+test test_alpenglow_ax_key_rotation_withheld_keys ... ok
+test test_alpenglow_block_needs_leader_commitment ... ok
+test test_alpenglow_4 ... ok
+test test_alpenglow_1 ... ok
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out; finished in 1236.36s
+(counters are process-wide across the 13 tests; single-validator tests make the leader the relay of every shred.)
+unit suites: agave-ax-sig 38, agave-votor-messages 11, agave-votor-transport 32, solana-turbine 52, agave-pq-auth 2,
+  solana-tls-utils 8, solana-runtime ax_keys 2: all pass. agave-bls-sigverify 27 pass / 4 fail (legacy BLS tests).
+  solana-streamer quic 33 pass / 1 fail (needs 127.0.0.2, macOS only). agave-votor 134 pass / 21 fail (same 21 legacy tests).
+demo with --alpenglow: exit 0, all 11 steps; 4 ingest connections proved their channel key.
+
+=== Milestone 18 regression (2026-12-06): node identity is the hash of a Falcon-512 key ===
+key rotation: tables_installed=60 votes_accepted_after_first_period=3968 votes_rejected=0 key_messages_rejected=0
+test test_alpenglow_ax_key_rotation ... ok
+test test_alpenglow_4_1_offline ... ok
+tampered repair responses: slots_sent_a_tampered_shred=10 recorded_as_duplicate=10 (upstream expects 9 of 10)
+test test_alpenglow_lagging_validator_catches_up ... ok
+test test_alpenglow_block_needs_leader_commitment ... ok
+test test_alpenglow_ax_votes_verify ... ok
+test test_alpenglow_ax_rejects_mis_keyed_validator ... ok
+tampered repair responses: slots_sent_a_tampered_shred=10 recorded_as_duplicate=10 (upstream expects 9 of 10)
+test test_alpenglow_basic_equivocation ... ok
+test test_alpenglow_ax_no_finality_without_enough_valid_votes ... ok
+test test_restart_node_alpenglow ... ok
+test test_alpenglow_4 ... ok
+fragments: sent_with_tag=58618 accepted=58617 bad_tag=0 unknown_sender=1652 not_sent_no_key=1908 right_tag_wrong_sender=0
+erasure batches: with_conflicting_roots=0 shreds_dropped_for_minority_root=0
+rotor: leader_sent_to_relay=228447 leader_sent_to_all_as_relay=220001 relay_sent_to_all=213714 received_not_as_relay=694230
+block commitments: copies_accepted=918 copies_rejected=28 blocks_ready=293 forwarded_as_relay=242 conflicts=0
+channel proofs: verified=16 wrong=0 connections_ended_before_proof=0
+test test_alpenglow_finalization_proof ... ok
+key rotation with one validator withholding keys: tables_installed=27 votes_accepted_after_first_period=2242 votes_rejected=384
+test test_alpenglow_ax_key_rotation_withheld_keys ... ok
+test test_alpenglow_1 ... ok
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out; finished in 1288.13s
+(counters are process-wide across the 13 tests.)
+unit suites: solana-keypair 12, solana-gossip 209 + 3 network tests, agave-ax-sig 38, agave-votor-messages 11, agave-votor-transport 32,
+  solana-turbine 52, agave-pq-auth 2, solana-tls-utils 9, solana-runtime ax_keys 2: all pass. agave-bls-sigverify 27 pass / 4 fail (legacy).
+  solana-streamer quic 33 pass / 1 fail (macOS only). agave-votor 134 pass / 21 fail (same 21 legacy tests).
+gossip network tests:
+demo with --alpenglow: exit 0, all 11 steps; key registry demo: exit 0.
+
+== Milestone 19 (slashing), 2026-12-06, regress.sh m19 ==
+Unit: solana-keypair 12, solana-gossip 209 + 3 network, agave-ax-sig 40, votor-messages 11,
+votor-transport 32, solana-turbine 52, pq-auth 2, tls-utils 9, solana-runtime ax_keys 3: all pass.
+bls-sigverify 27 pass / 4 fail (legacy BLS tests), streamer QUIC 33 / 1 (macOS), votor 134 / 21 (same 21 as baseline).
+Cluster: 13 passed; 0 failed; finished in 1273.17s. No ban; key rotation: 0 votes rejected.
+  fragments: sent_with_tag=58958 accepted=58949 bad_tag=0 unknown_sender=0
+  rotor: leader_sent_to_relay=51441 leader_sent_to_all_as_relay=70287 relay_sent_to_all=48140
+  block commitments: copies_accepted=912 copies_rejected=32 blocks_ready=289 conflicts=0
+  channel proofs: verified=16 wrong=0
+Demos: main (--alpenglow) exit 0; key registry exit 0; slashing exit 0 (see demo-slashing.txt).
+
+== Milestone 20 (Falcon vote and stake keys, no BLS key on chain, certificates refused), 2026-12-06, regress.sh m20 ==
+Unit: solana-keypair 12, solana-gossip 209 + 3 network, agave-ax-sig 40, votor-messages 11,
+votor-transport 32, solana-turbine 52, pq-auth 2, tls-utils 9, solana-runtime ax_keys 3: all pass.
+solana-vote-program 211 pass. streamer QUIC 33 / 1 (macOS), votor 134 / 21 (same 21 as baseline).
+bls-sigverify: 11 pass / 4 fail (the same 4 legacy BLS-vote tests) / 17 ignored (tests of BLS certificate
+acceptance, which this fork now refuses); new test certificates_are_dropped_unread passes.
+Cluster: 13 passed; 0 failed; finished in 1317.22s. Every node, vote account and stake account is a Falcon key hash.
+  key rotation: tables_installed=60 votes_accepted_after_first_period=3929 votes_rejected=0 key_messages_rejected=0
+  block commitments: copies_accepted=797 copies_rejected=26 blocks_ready=259 conflicts=0
+  channel proofs: verified=16 wrong=0
+Demos: main (--alpenglow) exit 0; key registry exit 0; slashing exit 0 (9% of the offender's stake burned).
+
+== Milestone 20, final code (standstill refresh sends no certificate), 2026-12-07, regress.sh m20b ==
+Unit: keypair 12, gossip 209 + 3 network, ax-sig 40, votor-messages 11, votor-transport 32, turbine 52,
+pq-auth 2, tls-utils 9, runtime ax_keys 3: all pass. bls-sigverify 11 pass / 4 fail / 17 ignored,
+streamer QUIC 33 / 1, votor 135 / 21 (same 21 as baseline; one new passing test).
+Cluster: 13 passed; 0 failed; finished in 1278.70s. No ban, no certificate received.
+  key rotation: tables_installed=60 votes_accepted_after_first_period=4055 votes_rejected=0 key_messages_rejected=0
+Demos: main exit 0; key registry exit 0; slashing exit 0.
+Ban hunt: 13 tests in one process on the milestone 19 build with reasons visible:
+  3x "bls_cert_sigverify: banned sender=<first node> due to error verify signature failed with VerificationFailed"

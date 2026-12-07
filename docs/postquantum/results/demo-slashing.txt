@@ -1,0 +1,44 @@
+== 1. Before: both validators' stake, and an empty slashing ledger
+epoch 0, slot 13: stake delegated to validator 4g2nV7tRWBvw2JjT2gcm3rSswFdqS89SLFhK1F3YT1xu
+  stake account CZsExYZzTM4DridZrFEcLxMC5sUFdnkS2T5pvkZDAihj: 111111000000000 lamports, 111110997717120 delegated
+  total supply: 503111783886684733 lamports
+  stake account CqTjHsyn3r2ZCkHxLoQcmC3iJkyGQV4FzACLKmhPVGpo: 1000000000000000 lamports, 999999997717120 delegated
+slashing ledger: 0 offense(s) awaiting the epoch boundary, 0 single vote(s) held
+== 2. The validator signs two different blocks for one slot (test tool, its own keys)
+validator 4g2nV7tRWBvw2JjT2gcm3rSswFdqS89SLFhK1F3YT1xu signed two different blocks for slot 8; proof written to <work dir>/proof.b64
+exit code: 0
+== 3. A vote the validator never cast is refused by the program
+slot 8 validator 4g2nV7tRWBvw2JjT2gcm3rSswFdqS89SLFhK1F3YT1xu: reporting its two votes
+  vote for block Bswb3UyeD1pUTaGiE6WvqwFpJZsQSEY1xhJePCDTHdvp: REJECTED by RPC: Transaction simulation failed: Error processing Instruction 1: custom program error: 0x1
+  vote for block D2ZcUbtpG5sKq7XLeB4YnpNnTGSptKCxTddoNeydzJQq: REJECTED by RPC: Transaction simulation failed: Error processing Instruction 1: custom program error: 0x1
+slashing ledger: 0 offense(s) awaiting the epoch boundary, 0 single vote(s) held
+exit code: 3
+== 4. Anyone reports the two real votes, one transaction each
+slot 8 validator 4g2nV7tRWBvw2JjT2gcm3rSswFdqS89SLFhK1F3YT1xu: reporting its two votes
+sent: wyU7MqnWbg2GoK6TriTooyd5g2AvfADe57U1yxibbA5nExXr3kGriCjcgamVAFxuPBTWhy1EBQMUCxKcXfP1Jup
+  vote for block Bswb3UyeD1pUTaGiE6WvqwFpJZsQSEY1xhJePCDTHdvp: on record (transaction of 3210 bytes, slot 15)
+sent: 38TER54fEDWvvx8yEcaDkX7fEyC4LbvBbv7FFzhxz7JA6VxfGmJ84ypoo9Tr14NafLNA6ieQx9qgQ8ojuZEAJMfv
+  vote for block D2ZcUbtpG5sKq7XLeB4YnpNnTGSptKCxTddoNeydzJQq: on record (transaction of 3210 bytes, slot 16)
+slashing ledger: 1 offense(s) awaiting the epoch boundary, 0 single vote(s) held
+  offense: validator 4g2nV7tRWBvw2JjT2gcm3rSswFdqS89SLFhK1F3YT1xu committed to two blocks in slot 8 (reported in epoch 0)
+exit code: 0
+== 5. Reporting them again changes nothing
+slot 8 validator 4g2nV7tRWBvw2JjT2gcm3rSswFdqS89SLFhK1F3YT1xu: reporting its two votes
+  vote for block Bswb3UyeD1pUTaGiE6WvqwFpJZsQSEY1xhJePCDTHdvp: already on record
+  vote for block D2ZcUbtpG5sKq7XLeB4YnpNnTGSptKCxTddoNeydzJQq: already on record
+slashing ledger: 1 offense(s) awaiting the epoch boundary, 0 single vote(s) held
+  offense: validator 4g2nV7tRWBvw2JjT2gcm3rSswFdqS89SLFhK1F3YT1xu committed to two blocks in slot 8 (reported in epoch 0)
+exit code: 0
+== 6. Until the epoch ends the stake is untouched
+epoch 0, slot 17: stake delegated to validator 4g2nV7tRWBvw2JjT2gcm3rSswFdqS89SLFhK1F3YT1xu
+  stake account CZsExYZzTM4DridZrFEcLxMC5sUFdnkS2T5pvkZDAihj: 111111000000000 lamports, 111110997717120 delegated
+  total supply: 503111783886679733 lamports
+== 7. Wait for the epoch boundary (slot 96)
+epoch 1, slot 110: stake delegated to validator 4g2nV7tRWBvw2JjT2gcm3rSswFdqS89SLFhK1F3YT1xu
+  stake account CZsExYZzTM4DridZrFEcLxMC5sUFdnkS2T5pvkZDAihj: 101111211871921 lamports, 101111209589041 delegated
+  total supply: 503101783056520934 lamports
+  stake account CqTjHsyn3r2ZCkHxLoQcmC3iJkyGQV4FzACLKmhPVGpo: 1000000000000000 lamports, 999999997717120 delegated
+slashing ledger: 0 offense(s) awaiting the epoch boundary, 0 single vote(s) held
+validator log: slashing at the start of epoch 1: 1 offense(s) by 1 validator(s), 89998185 ppb of their stake, 9999788128079 lamports burned from 1 stake account(s)
+== 8. The chain keeps finalizing
+slot 111, six seconds later slot 142

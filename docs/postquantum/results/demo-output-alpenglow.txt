@@ -1,0 +1,54 @@
+== 1. Falcon-512 keys; the address is the SHA-256 hash of the public key
+alice: 9iJvyqb54YdZd2Y8M2bZvzq7vSuCsBwpovydP65Q2PQE
+bob:   AkUutf6iNDRXyX4rzySNEEk8PCeqyd2MqkVZPyTmnzVu
+== 2. Start the forked validator, with alice funded at genesis
+{"jsonrpc":"2.0","result":{"feature-set":2681577653,"solana-core":"4.4.2"},"id":1}
+
+alice balance: 500000000000000000 lamports
+bob balance:   0 lamports
+== 3. Falcon-signed transfer, alice -> bob, 2.5 SOL
+transaction size: 1830 bytes (Falcon-512 signature: 666, public key: 897)
+sent: 5kbnZrppgVjFcGevNMA1FJwPjzdLmbuNqRpsjgoQiGqNgmuQG7tevCMKFVcMqZapqgRrvTwPgnhtdLdM4HP1FVA
+CONFIRMED in slot 1
+exit code: 0
+alice balance: 499999997499995000 lamports
+bob balance:   2500000000 lamports
+== 4. Bob can spend what he received (second Falcon key)
+transaction size: 1830 bytes (Falcon-512 signature: 666, public key: 897)
+sent: 5rFmNaf9LnYY3krQmFJupVYjU1FZPST6tFUqDQsfX8hF6iP7tC3W3FQs4769cnQziA5Uu4j6rEyU4Qrg3qABMQXk
+CONFIRMED in slot 3
+exit code: 0
+bob balance:   1499995000 lamports
+== 5. Tampered Falcon signature, checked by RPC preflight
+transaction size: 1830 bytes (Falcon-512 signature: 666, public key: 897)
+REJECTED by RPC: Transaction simulation failed: Transaction did not pass signature verification
+exit code: 2
+== 6. Tampered Falcon signature sent past preflight, straight to the block producer
+transaction size: 1830 bytes (Falcon-512 signature: 666, public key: 897)
+sent: 23PjC6d5n83GaFiZREqoZ2VonaDNYUda6xijKwSqNntpXRjcwokNYkbfue6NtnahHFPmkCFUMy577TWhaf7CA6Yr
+NOT LANDED: the transaction never appeared in a block
+exit code: 4
+== 7. Ordinary Ed25519 transaction from the stock Solana CLI (funded faucet key)
+faucet balance: 1000000 SOL
+Error: RPC response error -32002: Transaction simulation failed: Transaction did not pass signature verification; 
+exit code: 1
+== 8. The chain keeps finalizing (validator flags: --alpenglow)
+processed slot: {"jsonrpc":"2.0","result":57,"id":1}
+
+finalized slot: {"jsonrpc":"2.0","result":57,"id":1}
+
+final bob balance: 1499995000 lamports
+== 9. Finalization proof checked from outside the validator (hash-based votes, key roots from chain)
+proof for slot 57 block EcyCUMeaPa83fvG9T6A3GToAFCuJUbGoig5qTCXrJqXN: 1530 bytes, 1 notarization votes, 0 notarization approvals, 0 finalization votes
+1 validators, total stake 999999997717120; key period 0 (18000 slots); 1 key roots read from chain
+FINAL (fast): notarization votes from 100.0% of stake, every signature and key path verified
+exit code: 0
+== 10. The same proof with the block id changed
+proof for slot 57 block EcyCUMeaPa83fvG9T6A3GToAFCuJUbGoig5qTCXrJqXN: 1530 bytes, 1 notarization votes, 0 notarization approvals, 0 finalization votes
+tampered: block id changed to Egsc7rNfHQcm5cP7xbRVAPYPWDU5BYNiJYPixPqr2eBi
+1 validators, total stake 999999997717120; key period 0 (18000 slots); 1 key roots read from chain
+NOT PROVEN: BadSignature([2, 110, 193, 90, 124, 53, 198, 28, 143, 252, 141, 15, 80, 143, 186, 110, 109, 126, 41, 72, 22, 74, 87, 74, 180, 37, 114, 15, 23, 218, 205, 140])
+exit code: 3
+== 11. Equivocation evidence held by the node (none expected from an honest leader)
+the node holds no equivocation proofs
+exit code: 0

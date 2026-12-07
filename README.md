@@ -10,6 +10,19 @@
 [![Release status](https://github.com/anza-xyz/agave/actions/workflows/release.yml/badge.svg)](https://github.com/anza-xyz/agave/actions/workflows/release.yml)
 [![codecov](https://codecov.io/gh/anza-xyz/agave/branch/master/graph/badge.svg)](https://codecov.io/gh/anza-xyz/agave)
 
+# Post-quantum fork
+
+This repository is a research fork of Agave `v4.4.2`. Transaction signatures,
+validator votes, node identities, gossip, block propagation and channel key
+exchange use post-quantum schemes (Falcon-512, hash-based one-time signatures,
+ML-KEM-768), following section 5 of the Alpenglow white paper v1.2.
+
+It is a proof of concept: unaudited, not compatible with Solana mainnet or with
+upstream Agave nodes and tooling, and not for use with real funds. Start with
+[POSTQUANTUM.md](POSTQUANTUM.md). Build with `pq-wallet/build.sh` as described
+in [docs/postquantum/testing.md](docs/postquantum/testing.md); the upstream
+instructions below are unchanged and partly do not apply.
+
 # Building
 
 ## **1. Install rustc, cargo and rustfmt.**

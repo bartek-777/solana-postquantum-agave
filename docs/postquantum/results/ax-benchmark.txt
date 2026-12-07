@@ -1,0 +1,14 @@
+Ax (WOTS-TS, w = 32, T = 781, 192-bit hashes)
+  signature            952 B   (paper: 952 B)
+  public key           24 B    (paper: 24 B)
+  zero-bit signature   24 B    (paper: 24 B)
+  one-time keygen      47.773µs
+  sign                 648.725µs   (paper: 202 us; mean grinding attempts here: 16141, paper: ~2^14)
+  verify               11.741µs   (paper: 7.5 us)
+  verify 1,000 votes   11.770709ms on one core   (paper: 7.5 ms)
+Epoch of 18000 slots, 13 one-time values per slot
+  key generation       500.054333ms on all cores
+  broadcast per epoch  5.36 MiB per validator   (paper: 5.36 MB)
+  Merkle path          19 levels, 456 B   (paper: 19 levels)
+  signature for an outside verifier: 1432 B (signature + one-time key + path)
+BUILD EXIT 0; target size: 4.1G; free: 16Gi

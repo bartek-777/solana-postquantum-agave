@@ -1,0 +1,31 @@
+== 1. In key period 0, roots for periods 1 to 4 are on chain from genesis
+node 6e72v4Frs3fkfzUyKE8NyDT4emxnNKF9evthd3ovNf3T signs for itself
+slot 0 is in key period 0; roots for the next 4 periods are already on chain
+exit code: 0
+== 2. Wait for key period 1 (slot 64)
+finalized slot: 72
+== 3. Commit the root for period 5 by transaction
+node 6e72v4Frs3fkfzUyKE8NyDT4emxnNKF9evthd3ovNf3T signs for itself
+slot 73 is in key period 1 (64 slots each); generating the key table for period 5
+sent: 3QCQodZmH8sAxsTxNnomcTAK7t4rKVYxBrQxaEChhbB97e5sefdL429N5xugJsB3Vr4FqoCzSW4gKPFiYge1FFN4
+CONFIRMED in slot 74
+key root for period 5 is on chain
+exit code: 0
+== 4. The same again: nothing left to commit
+node 6e72v4Frs3fkfzUyKE8NyDT4emxnNKF9evthd3ovNf3T signs for itself
+slot 74 is in key period 1; roots for the next 4 periods are already on chain
+exit code: 0
+== 5. A root too far ahead (period 9) is refused by the program
+node 6e72v4Frs3fkfzUyKE8NyDT4emxnNKF9evthd3ovNf3T signs for itself
+slot 74 is in key period 1 (64 slots each); generating the key table for period 9
+REJECTED by RPC: Transaction simulation failed: Error processing Instruction 1: invalid program argument
+exit code: 2
+== 6. Another node (its own Falcon identity, funded) cannot commit for this validator
+other node: siZioPiN9z897n2RBzHgFc6WCCdFyJAQ1ir5WuYqajK
+CONFIRMED in slot 75
+node siZioPiN9z897n2RBzHgFc6WCCdFyJAQ1ir5WuYqajK signs for itself
+slot 76 is in key period 1 (64 slots each); generating the key table for period 5
+REJECTED by RPC: Transaction simulation failed: Error processing Instruction 1: missing required signature for instruction
+exit code: 2
+== 7. The chain keeps finalizing
+finalized slot: 83
