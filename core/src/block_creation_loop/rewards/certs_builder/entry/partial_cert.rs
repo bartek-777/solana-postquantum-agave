@@ -79,7 +79,13 @@ impl PartialCert {
         // Note: this does not affect normal certificate construction, as that requires at least
         // 60% stake participation. For such a certificate to aggregate to the identity signature,
         // all 60% must be malicious.
-        if signature == *IDENTITY_SIGNATURE {
+        //
+        // PoC: in this fork every aggregate is the identity (votes carry no
+        // BLS signature) and the footer field is only a placeholder next to
+        // the leader's attested bitmap, so the rule does not apply.
+        if signature == *IDENTITY_SIGNATURE
+            && !solana_runtime::validated_reward_certificate::VOTE_ATTESTATIONS
+        {
             return BuildResult::Identity;
         }
         BuildResult::Success {
