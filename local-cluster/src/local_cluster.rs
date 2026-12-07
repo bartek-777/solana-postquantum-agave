@@ -259,7 +259,7 @@ impl LocalCluster {
                     if *in_genesis {
                         let node_keypair = node_keypair.insecure_clone();
                         let vote_keypair = vote_keypair.insecure_clone();
-                        let stake_keypair = Keypair::new();
+                        let stake_keypair = Keypair::new_falcon();
                         Some((
                             ValidatorVoteKeypairs::new(node_keypair, vote_keypair, stake_keypair),
                             stake,

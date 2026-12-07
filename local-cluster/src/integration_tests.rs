@@ -78,8 +78,9 @@ pub struct ValidatorKeys {
 impl ValidatorKeys {
     pub fn new() -> Self {
         Self {
-            node_keypair: Arc::new(Keypair::new()),
-            vote_keypair: Arc::new(Keypair::new()),
+            // PoC: a node identity is the hash of a Falcon-512 key.
+            node_keypair: Arc::new(Keypair::new_falcon()),
+            vote_keypair: Arc::new(Keypair::new_falcon()),
         }
     }
 }

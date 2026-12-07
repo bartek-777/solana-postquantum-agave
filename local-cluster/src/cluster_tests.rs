@@ -692,6 +692,7 @@ fn convert_datagram_to_vote_message(
     let (rank, sender_entry) = rank_map.get_ranked_entry_for_node(&sender)?;
     let signature = SignatureAffine::try_from(vote_msg.signature).ok()?;
     Some(VoteMessage {
+        ax: Vec::new(),
         vote: vote_msg.vote,
         signature,
         rank,
