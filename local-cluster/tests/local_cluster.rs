@@ -6841,7 +6841,10 @@ fn test_alpenglow_vote_bandwidth() {
         "bandwidth: {slots} slots in {seconds:.1} s ({:.0} ms per slot), {NUM_NODES} validators",
         seconds * 1000.0 / slots
     );
-    let mut vote_bytes_per_peer_slot = 0.0;
+    // Votes and approvals are what the paper's estimate counts. Key table
+    // chunks it counts once per epoch, and block commitments travel with
+    // Rotor (64 relays per slot forward one; here all four nodes are relays).
+    let (mut votes, mut vote_messages, mut chunks, mut commitments) = (0.0, 0.0, 0.0, 0.0);
     for (index, (tag, name)) in wire::KINDS.iter().enumerate() {
         let count = wire::BROADCASTS[index].load(Relaxed) as f64;
         if count == 0.0 {
@@ -6853,37 +6856,45 @@ fn test_alpenglow_vote_bandwidth() {
             bytes / count,
             count / slots / nodes
         );
-        // Everything but key table chunks is what the paper's figure covers.
-        if *tag != 14 {
-            vote_bytes_per_peer_slot += bytes / slots / nodes;
+        match tag {
+            14 => chunks += bytes / slots / nodes,
+            16 => commitments += bytes / slots / nodes,
+            _ => {
+                votes += bytes / slots / nodes;
+                vote_messages += count / slots / nodes;
+            }
         }
     }
     let datagrams = wire::DATAGRAMS.load(Relaxed) as f64;
     let datagram_bytes = wire::DATAGRAM_BYTES.load(Relaxed) as f64;
     let udp_packets = wire::UDP_PACKETS.load(Relaxed) as f64;
     let udp_bytes = wire::UDP_BYTES.load(Relaxed) as f64;
-    let on_wire = (udp_bytes + 28.0 * udp_packets) / slots / nodes / peers;
+    // QUIC header and authentication tag, acknowledgements and keep-alives,
+    // and 28 bytes of UDP and IP header per packet, spread over the messages.
+    let framing = (udp_bytes + 28.0 * udp_packets - datagram_bytes) / datagrams;
+    let votes_on_wire = votes + framing * vote_messages;
     println!(
-        "bandwidth: per validator, per peer, per slot: {:.0} bytes of votes, approvals and \
-         commitments before framing (paper: 2,148 with MAC and headers); {:.0} bytes of everything \
-         before framing; {on_wire:.0} bytes on the wire with QUIC, UDP and IP headers, in {:.1} \
-         packets ({:.0} bytes of framing per message)",
-        vote_bytes_per_peer_slot,
-        datagram_bytes / slots / nodes / peers,
+        "bandwidth: per validator, per peer, per slot: votes and approvals {votes:.0} bytes in \
+         {vote_messages:.2} messages (paper: 2,016 in 3); framing {framing:.0} bytes per message \
+         (paper: 44: 16 MAC, 28 UDP and IP); on the wire {votes_on_wire:.0} bytes (paper: 2,148)"
+    );
+    println!(
+        "bandwidth: at 1,500 validators and 200 ms slots that is {:.0} Mbit/s per validator for \
+         votes and approvals (paper: 129 Mbit/s)",
+        votes_on_wire * 1_500.0 * 8.0 / 0.2 / 1e6
+    );
+    println!(
+        "bandwidth: besides, per peer and slot: key table chunks {chunks:.0} bytes (paper: 298, \
+         each table sent once per epoch; here it is re-sent in a loop), block commitments \
+         {commitments:.0} bytes (every node is a relay here); all messages on the wire \
+         {:.0} bytes in {:.1} UDP packets",
+        (udp_bytes + 28.0 * udp_packets) / slots / nodes / peers,
         udp_packets / slots / nodes / peers,
-        (udp_bytes + 28.0 * udp_packets - datagram_bytes) / datagrams,
     );
-    println!(
-        "bandwidth: at 1,500 validators that is {:.0} Mbit/s per validator for votes at this slot \
-         time (paper: 129 Mbit/s at 200 ms slots)",
-        on_wire * 1_499.0 * 8.0 / (seconds / slots) / 1e6
-    );
-    assert!(datagrams > 0.0 && udp_bytes >= datagram_bytes);
-    // Within a factor of the paper's estimate either way.
-    assert!(
-        (1_000.0..4_300.0).contains(&vote_bytes_per_peer_slot),
-        "{vote_bytes_per_peer_slot} bytes per peer and slot"
-    );
+    assert!(datagrams > 0.0 && udp_bytes >= datagram_bytes * 0.9);
+    // Within 15% of the paper's estimate, and the framing is modest.
+    assert!((1_700.0..2_470.0).contains(&votes_on_wire), "{votes_on_wire} bytes per peer and slot");
+    assert!(framing < 120.0, "{framing} bytes of framing per message");
 }
 
 /// PoC: a validator that was not in genesis joins a running chain. It

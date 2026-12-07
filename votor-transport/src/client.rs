@@ -422,7 +422,9 @@ impl OutboundLoop {
             }
         }
         self.stats.datagrams_sent.fetch_add(sent, Ordering::Relaxed);
-        if crate::wire_stats::MEASURE.load(Ordering::Relaxed) {
+        if !crate::wire_stats::MEASURE.load(Ordering::Relaxed) {
+            self.udp_seen.clear();
+        } else {
             use crate::wire_stats::{DATAGRAMS, DATAGRAM_BYTES, UDP_BYTES, UDP_PACKETS};
             DATAGRAMS.fetch_add(sent, Ordering::Relaxed);
             DATAGRAM_BYTES.fetch_add(sent.saturating_mul(message.len() as u64), Ordering::Relaxed);
@@ -432,7 +434,13 @@ impl OutboundLoop {
                     continue;
                 };
                 let udp = connection.stats().udp_tx;
-                let seen = self.udp_seen.entry(*peer).or_insert((0, 0));
+                // A connection seen for the first time starts from what it
+                // has sent so far (its handshake is not vote traffic). The
+                // packet of the message just queued is counted next time.
+                let seen = self
+                    .udp_seen
+                    .entry(*peer)
+                    .or_insert((udp.datagrams, udp.bytes));
                 UDP_PACKETS.fetch_add(udp.datagrams.saturating_sub(seen.0), Ordering::Relaxed);
                 UDP_BYTES.fetch_add(udp.bytes.saturating_sub(seen.1), Ordering::Relaxed);
                 *seen = (udp.datagrams, udp.bytes);
