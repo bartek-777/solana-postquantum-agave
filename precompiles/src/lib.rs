@@ -50,8 +50,19 @@ impl Precompile {
     }
 }
 
+/// PoC: whether the chain has the signature-checking precompiles. All three
+/// (secp256k1, Ed25519, secp256r1) check elliptic-curve signatures, which a
+/// quantum computer can forge, so this fork has none of them: their program
+/// ids are not programs here, and a transaction that names one fails to
+/// load ("program account not found"). Programs that want a signature
+/// checked have the Falcon-512 witness of the transaction itself.
+pub const ELLIPTIC_CURVE_PRECOMPILES: bool = false;
+
 /// The list of all precompiled programs
 static PRECOMPILES: LazyLock<Vec<Precompile>> = LazyLock::new(|| {
+    if !ELLIPTIC_CURVE_PRECOMPILES {
+        return vec![];
+    }
     vec![
         Precompile::new(
             solana_sdk_ids::secp256k1_program::id(),

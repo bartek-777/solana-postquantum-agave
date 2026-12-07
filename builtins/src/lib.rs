@@ -15,7 +15,6 @@ pub mod prototype;
 
 use {
     crate::prototype::{BuiltinPrototype, StatelessBuiltinPrototype},
-    agave_feature_set as feature_set,
     solana_program_runtime::solana_sbpf::program::BuiltinFunctionDefinition,
     solana_sdk_ids::{bpf_loader, bpf_loader_deprecated, bpf_loader_upgradeable},
 };
@@ -102,26 +101,11 @@ pub static BUILTINS: &[BuiltinPrototype] = &[
         program_id: solana_pq_witness_program::ID,
         register_fn: solana_pq_witness_program::Entrypoint::register,
     },
-    BuiltinPrototype {
-        #[cfg(not(feature = "dev-context-only-utils"))]
-        core_bpf_migration_config: None,
-        #[cfg(feature = "dev-context-only-utils")]
-        core_bpf_migration_config: Some(test_only::zk_token_proof_program::CONFIG),
-        name: "zk_token_proof_program",
-        enable_feature_id: Some(feature_set::zk_token_sdk_enabled::id()),
-        program_id: solana_sdk_ids::zk_token_proof_program::id(),
-        register_fn: solana_zk_token_proof_program::Entrypoint::register,
-    },
-    BuiltinPrototype {
-        #[cfg(not(feature = "dev-context-only-utils"))]
-        core_bpf_migration_config: None,
-        #[cfg(feature = "dev-context-only-utils")]
-        core_bpf_migration_config: Some(test_only::zk_elgamal_proof_program::CONFIG),
-        name: "zk_elgamal_proof_program",
-        enable_feature_id: Some(feature_set::zk_elgamal_proof_program_enabled::id()),
-        program_id: solana_sdk_ids::zk_elgamal_proof_program::id(),
-        register_fn: solana_zk_elgamal_proof_program::Entrypoint::register,
-    },
+    // PoC: the ZK Token and ZK ElGamal proof programs are not builtins of
+    // this chain. They verify proofs over twisted ElGamal encryption on
+    // Curve25519, which hides nothing from a quantum computer; their program
+    // ids are not programs here. (Token-2022 confidential transfers, which
+    // call them, therefore do not work.)
 ];
 
 pub static STATELESS_BUILTINS: &[StatelessBuiltinPrototype] = &[];
@@ -328,13 +312,9 @@ mod tests {
             &super::BUILTINS[5].core_bpf_migration_config,
             &Some(super::test_only::compute_budget_program::CONFIG)
         );
-        assert_eq!(
-            &super::BUILTINS[6].core_bpf_migration_config,
-            &Some(super::test_only::zk_token_proof_program::CONFIG)
-        );
-        assert_eq!(
-            &super::BUILTINS[7].core_bpf_migration_config,
-            &Some(super::test_only::zk_elgamal_proof_program::CONFIG)
-        );
+        // PoC: the two programs of this fork follow; the ZK proof programs
+        // are not builtins here.
+        assert_eq!(super::BUILTINS.len(), 8);
+        assert!(super::BUILTINS.iter().all(|builtin| !builtin.name.starts_with("zk_")));
     }
 }

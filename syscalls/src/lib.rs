@@ -114,6 +114,8 @@ pub enum SyscallError {
     },
     #[error("InvalidAttribute")]
     InvalidAttribute,
+    #[error("elliptic-curve syscalls are not available on this chain")]
+    EllipticCurveNotAvailable,
     #[error("Invalid pointer")]
     InvalidPointer,
     #[error("Arithmetic overflow")]
@@ -301,6 +303,45 @@ impl HasherImpl for Sha512Hasher {
 // NOTE: This macro name is checked by gen-syscall-list to create the list of
 // syscalls. If this macro name is changed, or if a new one is added, then
 // gen-syscall-list/build.rs must also be updated.
+/// PoC: whether programs can call the chain's elliptic-curve syscalls
+/// (secp256k1 public key recovery; Curve25519, BLS12-381 and BN254 point
+/// validation, arithmetic, pairings and compression). Everything they are
+/// used for (signatures, Pedersen commitments, pairing-based proofs) falls
+/// to a quantum computer, so this fork offers none of them. The names stay
+/// registered, so that a program that mentions one still loads; calling one
+/// ends the transaction with [`SyscallError::EllipticCurveNotAvailable`].
+/// Hashes (SHA-256, Keccak, Blake3, SHA-512, Poseidon), `sol_big_mod_exp`
+/// and the off-curve test of program addresses are not affected: none of
+/// them is a key or a signature.
+pub const ELLIPTIC_CURVE_SYSCALLS: bool = false;
+
+/// PoC: whether the syscall `name` of `environment` is the refusal that
+/// stands in for elliptic-curve syscalls (`None`: no such syscall). For
+/// tests in crates that cannot name the function types.
+pub fn is_refused_elliptic_curve_syscall(
+    environment: &BuiltinProgram<InvokeContext<'static, 'static>>,
+    name: &str,
+) -> Option<bool> {
+    environment
+        .get_function_registry()
+        .lookup_by_name(name.as_bytes())
+        .map(|(_, function)| function.0 as usize == SyscallEllipticCurveRefused::vm as usize)
+}
+
+/// Registers an elliptic-curve syscall, or its refusal; see
+/// [`ELLIPTIC_CURVE_SYSCALLS`].
+macro_rules! register_curve_function {
+    ($result:expr, $is_feature_active:expr, $name:expr, $call:ty $(,)?) => {
+        if !$is_feature_active {
+            Ok(())
+        } else if ELLIPTIC_CURVE_SYSCALLS {
+            <$call>::register(&mut $result, $name)
+        } else {
+            SyscallEllipticCurveRefused::register(&mut $result, $name)
+        }
+    };
+}
+
 macro_rules! register_feature_gated_function {
     ($result:expr, $is_feature_active:expr, $name:expr, $call:ty $(,)?) => {
         if $is_feature_active {
@@ -386,7 +427,7 @@ pub fn create_program_runtime_environment(
     SyscallHash::<Keccak256Hasher>::register(&mut result, "sol_keccak256")?;
 
     // Secp256k1 Recover
-    SyscallSecp256k1Recover::register(&mut result, "sol_secp256k1_recover")?;
+    register_curve_function!(result, true, "sol_secp256k1_recover", SyscallSecp256k1Recover)?;
 
     // Blake3
     register_feature_gated_function!(
@@ -405,31 +446,31 @@ pub fn create_program_runtime_environment(
     )?;
 
     // Elliptic Curve Operations
-    register_feature_gated_function!(
+    register_curve_function!(
         result,
         curve25519_syscall_enabled,
         "sol_curve_validate_point",
         SyscallCurvePointValidation
     )?;
-    register_feature_gated_function!(
+    register_curve_function!(
         result,
         curve25519_syscall_enabled,
         "sol_curve_group_op",
         SyscallCurveGroupOps
     )?;
-    register_feature_gated_function!(
+    register_curve_function!(
         result,
         curve25519_syscall_enabled,
         "sol_curve_multiscalar_mul",
         SyscallCurveMultiscalarMultiplication
     )?;
-    register_feature_gated_function!(
+    register_curve_function!(
         result,
         enable_bls12_381_syscall,
         "sol_curve_decompress",
         SyscallCurveDecompress
     )?;
-    register_feature_gated_function!(
+    register_curve_function!(
         result,
         enable_bls12_381_syscall,
         "sol_curve_pairing_map",
@@ -488,7 +529,7 @@ pub fn create_program_runtime_environment(
     )?;
 
     // Alt_bn128
-    register_feature_gated_function!(
+    register_curve_function!(
         result,
         enable_alt_bn128_syscall,
         "sol_alt_bn128_group_op",
@@ -520,7 +561,7 @@ pub fn create_program_runtime_environment(
     )?;
 
     // Alt_bn128_compression
-    register_feature_gated_function!(
+    register_curve_function!(
         result,
         enable_alt_bn128_compression_syscall,
         "sol_alt_bn128_compression",
@@ -2515,6 +2556,25 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallPoseidon {
         result.write_copy_of_slice(&hash.to_bytes());
 
         Ok(SUCCESS)
+    }
+}
+
+/// PoC: what every elliptic-curve syscall is on this chain; see
+/// [`ELLIPTIC_CURVE_SYSCALLS`].
+pub struct SyscallEllipticCurveRefused {}
+impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallEllipticCurveRefused {
+    type Error = Error;
+    fn rust(
+        invoke_context: &mut InvokeContext<'_, '_>,
+        _arg1: u64,
+        _arg2: u64,
+        _arg3: u64,
+        _arg4: u64,
+        _arg5: u64,
+    ) -> Result<u64, Error> {
+        let execution_cost = invoke_context.get_execution_cost();
+        invoke_context.consume_checked(execution_cost.syscall_base_cost)?;
+        Err(SyscallError::EllipticCurveNotAvailable.into())
     }
 }
 
@@ -8117,6 +8177,67 @@ mod tests {
         );
 
         assert_eq!(0, result.unwrap());
+    }
+
+    /// PoC: with every feature on, each elliptic-curve syscall is still a
+    /// name a program may mention, but what it runs is the refusal; the
+    /// hashes and the rest are the real thing.
+    #[test]
+    fn elliptic_curve_syscalls_are_refused() {
+        let env = create_program_runtime_environment(
+            &SVMFeatureSet::all_enabled(),
+            &SVMTransactionExecutionBudget::default(),
+            /* reject_deployment_of_broken_elfs */ false,
+            /* debugging_features */ false,
+        )
+        .unwrap();
+        let registered = |name: &str| {
+            env.get_function_registry()
+                .lookup_by_name(name.as_bytes())
+                .map(|(_, function)| function.0 as usize)
+        };
+        let refusal = SyscallEllipticCurveRefused::vm as usize;
+        for name in [
+            "sol_secp256k1_recover",
+            "sol_curve_validate_point",
+            "sol_curve_group_op",
+            "sol_curve_multiscalar_mul",
+            "sol_curve_decompress",
+            "sol_curve_pairing_map",
+            "sol_alt_bn128_group_op",
+            "sol_alt_bn128_compression",
+        ] {
+            assert_eq!(registered(name), Some(refusal), "{name}");
+        }
+        for name in [
+            "sol_sha256",
+            "sol_keccak256",
+            "sol_blake3",
+            "sol_sha512",
+            "sol_poseidon",
+            "sol_big_mod_exp",
+            "sol_create_program_address",
+            "sol_invoke_signed_rust",
+        ] {
+            assert!(registered(name).is_some_and(|function| function != refusal), "{name}");
+        }
+
+        // Calling it charges the base cost and ends the program.
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+        let before = {
+            use solana_sbpf::vm::ContextObject;
+            invoke_context.get_remaining()
+        };
+        let result = SyscallEllipticCurveRefused::rust(&mut invoke_context, 1, 2, 3, 4, 5);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "elliptic-curve syscalls are not available on this chain"
+        );
+        let after = {
+            use solana_sbpf::vm::ContextObject;
+            invoke_context.get_remaining()
+        };
+        assert!(after < before);
     }
 
     #[test]

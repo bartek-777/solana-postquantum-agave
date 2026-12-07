@@ -611,6 +611,91 @@ mod tests {
         assert_eq!(stake_of(&bank, &keypairs[3]).1, after[3].1);
     }
 
+    /// PoC: the chain has no elliptic-curve programs. The three signature
+    /// precompiles and the two ZK ElGamal proof programs are not accounts
+    /// of a new chain, and a transaction that calls one does not execute.
+    #[test]
+    fn elliptic_curve_programs_do_not_exist() {
+        use {
+            solana_instruction::Instruction, solana_transaction::Transaction,
+            solana_transaction_error::TransactionError,
+        };
+        let _guard = PERIOD_LOCK.lock().unwrap();
+        set_genesis_key_period_slots(16);
+        let keypairs = vec![ValidatorVoteKeypairs::new_rand()];
+        let genesis_info = create_genesis_config_with_vote_accounts_and_cluster_type(
+            1_000_000_000_000,
+            &keypairs,
+            vec![10_000_000_000],
+            ClusterType::Development,
+            &FeatureSet::all_enabled(),
+            true,
+        );
+        set_genesis_key_period_slots(ax::DEFAULT_KEY_TABLE_SLOTS);
+        drop(_guard);
+        let (bank, _bank_forks) =
+            Bank::new_with_bank_forks_for_tests(&genesis_info.genesis_config);
+        let payer = &genesis_info.mint_keypair;
+        let gone = [
+            ("Ed25519 signature check", solana_sdk_ids::ed25519_program::id()),
+            ("secp256k1 signature check", solana_sdk_ids::secp256k1_program::id()),
+            ("secp256r1 signature check", solana_sdk_ids::secp256r1_program::id()),
+            ("ZK ElGamal proof program", solana_sdk_ids::zk_elgamal_proof_program::id()),
+            ("ZK Token proof program", solana_sdk_ids::zk_token_proof_program::id()),
+        ];
+        for (name, program) in gone {
+            assert!(bank.get_account(&program).is_none(), "{name} has an account");
+            bank.register_unique_recent_blockhash_for_test();
+            let result = bank.process_transaction(&Transaction::new_signed_with_payer(
+                &[Instruction::new_with_bytes(program, &[0; 16], vec![])],
+                Some(&payer.pubkey()),
+                &[payer],
+                bank.last_blockhash(),
+            ));
+            assert_eq!(result, Err(TransactionError::ProgramAccountNotFound), "{name}");
+        }
+        // The programs of this fork and the system program are there.
+        for program in [key_table_owner::ID, solana_sdk_ids::system_program::id()] {
+            assert!(bank.get_account(&program).is_some());
+        }
+        // Programs can still mention the elliptic-curve syscalls, but with
+        // every feature on each of them is the refusal; hashes and the rest
+        // are the real thing.
+        let features = FeatureSet::all_enabled().runtime_features();
+        let environment = solana_syscalls::create_program_runtime_environment(
+            &features,
+            &solana_program_runtime::execution_budget::SVMTransactionExecutionBudget::new_with_defaults(
+                features.raise_cpi_nesting_limit_to_8,
+            ),
+            false,
+            false,
+        )
+        .unwrap();
+        for name in [
+            "sol_secp256k1_recover",
+            "sol_curve_validate_point",
+            "sol_curve_group_op",
+            "sol_curve_multiscalar_mul",
+            "sol_curve_decompress",
+            "sol_curve_pairing_map",
+            "sol_alt_bn128_group_op",
+            "sol_alt_bn128_compression",
+        ] {
+            assert_eq!(
+                solana_syscalls::is_refused_elliptic_curve_syscall(&environment, name),
+                Some(true),
+                "{name}"
+            );
+        }
+        for name in ["sol_sha256", "sol_keccak256", "sol_poseidon", "sol_create_program_address"] {
+            assert_eq!(
+                solana_syscalls::is_refused_elliptic_curve_syscall(&environment, name),
+                Some(false),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn key_roots_are_recorded_once_and_only_for_coming_periods() {
         let _guard = PERIOD_LOCK.lock().unwrap();
