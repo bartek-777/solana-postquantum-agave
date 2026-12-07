@@ -394,8 +394,10 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                 .value_name("BLS_PUBKEY")
                 .multiple(true)
                 .takes_value(true)
-                .required(true)
-                .help("The bootstrap validator's bls pubkey"),
+                .help(
+                    "The bootstrap validator's bls pubkey. PoC: not needed and not used; this \
+                     fork puts no BLS key on chain.",
+                ),
         )
         .arg(
             Arg::with_name("ledger_path")
@@ -859,6 +861,28 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         }
     }
 
+    // PoC: an Alpenglow chain of this fork gets the programs a running
+    // chain needs for staking transactions (the stake program is not a
+    // builtin), the way the test validator does. Without them a validator
+    // could not be registered after genesis.
+    if is_alpenglow {
+        for (address, account) in solana_program_binaries::spl_programs(&rent)
+            .into_iter()
+            .chain(solana_program_binaries::core_bpf_programs(&rent, |_feature| true))
+        {
+            if !genesis_config.accounts.contains_key(&address) {
+                genesis_config.add_account(address, account);
+            }
+        }
+    }
+    // PoC: every bootstrap validator of an Alpenglow chain takes part in
+    // consensus. The vote account field upstream fills with a BLS key gets
+    // the account's tag, whether or not a (meaningless) BLS key was named.
+    let bootstrap_validator_bls_pubkeys = if is_alpenglow {
+        Some(vec![BLSPubkeyCompressed([1; BLS_PUBLIC_KEY_COMPRESSED_SIZE]); bootstrap_validator_pubkeys.len() / 3])
+    } else {
+        bootstrap_validator_bls_pubkeys
+    };
     add_validator_accounts(
         &mut genesis_config,
         &mut bootstrap_validator_pubkeys.iter(),

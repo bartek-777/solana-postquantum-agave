@@ -835,6 +835,20 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
                  file: `staked_map_id: {<pubkey>: <SOL stake amount>}",
             ),
     )
+    // PoC: the code reads this option but only the test validator defined
+    // it. A validator behind NAT, or the first validator of a cluster (which
+    // has no entrypoint to ask), needs it to advertise the right address.
+    .arg(
+        Arg::with_name("advertised_ip")
+            .long("advertised-ip")
+            .value_name("HOST")
+            .takes_value(true)
+            .validator(solana_net_utils::is_host)
+            .help(
+                "DNS name or IP address for this validator to advertise in gossip [default: the \
+                 first --bind-address if it names one interface, else ask --entrypoint]",
+            ),
+    )
     .arg(
         Arg::with_name("bind_address")
             .long("bind-address")

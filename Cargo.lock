@@ -8719,6 +8719,7 @@ dependencies = [
  "solana-loader-v3-interface",
  "solana-native-token",
  "solana-poh-config",
+ "solana-program-binaries",
  "solana-pubkey 4.3.0",
  "solana-rent",
  "solana-rpc-client",

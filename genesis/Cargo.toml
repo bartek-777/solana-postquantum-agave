@@ -61,6 +61,7 @@ solana-pubkey = { workspace = true }
 solana-rent = { workspace = true }
 solana-rpc-client = { workspace = true }
 solana-rpc-client-api = { workspace = true }
+solana-program-binaries = { workspace = true }
 solana-runtime = { workspace = true }
 solana-sdk-ids = { workspace = true }
 solana-signer = { workspace = true }

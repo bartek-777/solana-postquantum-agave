@@ -260,6 +260,7 @@ fn commit_key_root(
     identity_path: &str,
     vote_path: &str,
     period: Option<u64>,
+    voter_path: Option<String>,
 ) {
     use {
         agave_ax_sig::{
@@ -275,6 +276,11 @@ fn commit_key_root(
             .unwrap_or_else(|e| die(&format!("cannot read key pair {path}: {e}")))
     };
     let (identity, vote) = (read(identity_path), read(vote_path));
+    // The one-time keys derive from the authorized voter's secret. That is
+    // the vote key pair for a validator made by the test validator or by
+    // `register-validator`, and the identity for one made by `solana-genesis`
+    // (name it with --voter).
+    let voter = voter_path.as_deref().map(read).unwrap_or_else(|| read(vote_path));
     let vote_account = vote.pubkey().to_bytes();
     // A node's identity is the address of its Falcon-512 key, so the node
     // signs this transaction itself, like any account holder.
@@ -318,7 +324,7 @@ fn commit_key_root(
         "slot {slot} is in key period {current} ({period_slots} slots each); generating the key \
          table for period {period}"
     );
-    let seed = seed_from_secret(&*vote.derive_secret(SEED_DERIVE_MESSAGE));
+    let seed = seed_from_secret(&*voter.derive_secret(SEED_DERIVE_MESSAGE));
     let root = table_root(&KeyTable::generate(&seed, &vote_account, period, period_slots));
 
     let program = Pubkey::from_str("AxKeys1111111111111111111111111111111111111").unwrap();
@@ -520,10 +526,12 @@ fn register_validator(
 /// The transfers go from the given key to a fresh account (funded first so
 /// that it exists) and differ in their amount, 1 to `count` lamports, so
 /// each is a distinct transaction. They are sent through the node's RPC
-/// without preflight, which forwards them to the leader. The landed count
+/// without preflight, which forwards them to the leader; with `tps` above
+/// zero the sends are paced at that rate (a node drops what it is sent
+/// faster than it can pass on). The landed count
 /// is the chain's transaction counter; nothing else may send transactions
 /// during the run.
-fn bench_transfers(url: &str, keyfile: &str, count: usize, threads: usize) {
+fn bench_transfers(url: &str, keyfile: &str, count: usize, threads: usize, tps: usize) {
     use {
         solana_rpc_client::rpc_client::RpcClient,
         solana_rpc_client_api::request::RpcRequest,
@@ -549,6 +557,7 @@ fn bench_transfers(url: &str, keyfile: &str, count: usize, threads: usize) {
         &build_signed_transaction(&keypair, &[fund], latest_blockhash(url), false),
         false,
     );
+    let funded = balance(url, &destination.to_string());
     let transaction_count = |commitment: &str| {
         rpc(url, "getTransactionCount", json!([{"commitment": commitment}]))["result"]
             .as_u64()
@@ -611,6 +620,13 @@ fn bench_transfers(url: &str, keyfile: &str, count: usize, threads: usize) {
                     let Some(wire) = signed.get(i) else {
                         return;
                     };
+                    // Pace the sends when a rate was asked for.
+                    if tps > 0 {
+                        let due = Duration::from_secs_f64(i as f64 / tps as f64);
+                        if let Some(wait) = due.checked_sub(started.elapsed()) {
+                            sleep(wait);
+                        }
+                    }
                     let sent: Result<String, _> = client.send(
                         RpcRequest::SendTransaction,
                         json!([BASE64_STANDARD.encode(wire), {
@@ -654,12 +670,132 @@ fn bench_transfers(url: &str, keyfile: &str, count: usize, threads: usize) {
     );
     let finalized_deadline = Instant::now() + Duration::from_secs(20);
     while transaction_count("finalized") < before + landed && Instant::now() < finalized_deadline {
-        sleep(Duration::from_millis(200));
+        sleep(Duration::from_millis(50));
     }
+    let finalized = transaction_count("finalized").saturating_sub(before).min(landed);
+    if landed == count as u64 {
+        // (When some never land, the wait for stragglers above hides this.)
+        println!(
+            "finalized: {finalized} of them, {:.2} s after the last one landed",
+            (started.elapsed().as_secs_f64() - landed_at).max(0.0)
+        );
+    } else {
+        println!("finalized: {finalized} of them");
+    }
+    // The counter also counts transactions that failed. The transfers were
+    // of 1 to `count` lamports, so what arrived says whether all succeeded.
+    let expected = (count as u64) * (count as u64 + 1) / 2;
+    let arrived = balance(url, &destination.to_string()).saturating_sub(funded);
+    if landed == count as u64 {
+        println!(
+            "the destination received {arrived} of {expected} lamports{}",
+            if arrived == expected { ": every transfer succeeded" } else { ": SOME TRANSFERS FAILED" }
+        );
+    } else {
+        println!(
+            "{} transfers never reached a block (dropped on the way in); the destination \
+             received {arrived} lamports",
+            count as u64 - landed
+        );
+    }
+}
+
+const KEY_REGISTRY: &str = "AxKeys1111111111111111111111111111111111111";
+
+/// One entry of a `solana-genesis --primordial-accounts-file`.
+fn genesis_yaml_entry(address: &[u8; 32], owner: &str, data: &[u8]) -> String {
+    // Rent exemption at the default rate, as the genesis tool assumes.
+    let balance = (128 + data.len() as u64) * 6_960;
+    let data = if data.is_empty() {
+        "~".to_string()
+    } else {
+        BASE64_STANDARD.encode(data)
+    };
+    format!(
+        "{}:\n  balance: {balance}\n  owner: {owner}\n  data: \"{data}\"\n  executable: false\n",
+        Pubkey::new_from_array(*address)
+    )
+}
+
+/// Writes the accounts a validator contributes to a genesis made with
+/// `solana-genesis`: its first key table and its key roots. They are public;
+/// the validator's secrets stay on its machine. `voter` is the key pair the
+/// validator will vote with (its identity, for `solana-genesis`).
+fn genesis_keys(voter_path: &str, vote_account: &str, period_slots: u32, out: &str) {
+    use {
+        agave_ax_sig::{
+            finality,
+            rotation::{table_root, ROOTS_AHEAD},
+            votes::{
+                key_table_address, seed_from_secret, VoteSigner, DEFAULT_KEY_TABLE_SLOTS,
+                SEED_DERIVE_MESSAGE,
+            },
+        },
+        solana_signer::Signer,
+    };
+    let voter = solana_keypair::read_keypair_file(voter_path)
+        .unwrap_or_else(|e| die(&format!("cannot read key pair {voter_path}: {e}")));
+    if !voter.is_falcon() {
+        die("the voter key pair is not a Falcon-512 key pair of this fork");
+    }
+    let vote_account = Pubkey::from_str(vote_account)
+        .or_else(|_| solana_keypair::read_keypair_file(vote_account).map(|k| k.pubkey()))
+        .unwrap_or_else(|_| die("the vote account is neither an address nor a key pair file"))
+        .to_bytes();
+    let seed = seed_from_secret(&*voter.derive_secret(SEED_DERIVE_MESSAGE));
+    let signer = VoteSigner::new(seed, vote_account, period_slots);
+    // As the test genesis does: the whole first table, its root, and the
+    // roots of the next periods (one for the paper's period length, up to
+    // four for short test periods). Later roots are committed in blocks.
+    let later = u64::from(DEFAULT_KEY_TABLE_SLOTS / period_slots).clamp(1, ROOTS_AHEAD);
+    let first_table = signer.key_table(0);
+    let mut roots = vec![(0u64, table_root(&first_table))];
+    roots.extend((1..=later).map(|period| (period, table_root(&signer.key_table(period)))));
+    let yaml = [
+        genesis_yaml_entry(&key_table_address(&vote_account), KEY_REGISTRY, &first_table.to_bytes()),
+        genesis_yaml_entry(
+            &finality::key_roots_address(&vote_account),
+            KEY_REGISTRY,
+            &finality::key_roots_data(&roots),
+        ),
+    ]
+    .concat();
+    fs::write(out, yaml).unwrap_or_else(|e| die(&format!("cannot write {out}: {e}")));
     println!(
-        "finalized: {} of them",
-        transaction_count("finalized").saturating_sub(before).min(landed)
+        "key accounts of vote account {} for {period_slots}-slot key periods (periods 0 to {later}) \
+         written to {out}",
+        Pubkey::new_from_array(vote_account)
     );
+}
+
+/// Writes the accounts every chain of this fork needs once: the key config
+/// (key period length) and the slashing ledger; and one funded account per
+/// `ADDRESS=LAMPORTS` given.
+fn genesis_common(period_slots: u32, funded: &[String], out: &str) {
+    use agave_ax_sig::{finality::slashing, votes};
+    let mut yaml = [
+        genesis_yaml_entry(&votes::config_address(), KEY_REGISTRY, &votes::table_header(period_slots)),
+        genesis_yaml_entry(
+            &slashing::ledger_address(),
+            KEY_REGISTRY,
+            &slashing::Ledger::default().to_bytes(),
+        ),
+    ]
+    .concat();
+    for entry in funded {
+        let (address, lamports) = entry
+            .split_once('=')
+            .and_then(|(address, lamports)| {
+                Some((Pubkey::from_str(address).ok()?, lamports.parse::<u64>().ok()?))
+            })
+            .unwrap_or_else(|| die("--fund takes ADDRESS=LAMPORTS"));
+        yaml.push_str(&format!(
+            "{address}:\n  balance: {lamports}\n  owner: 11111111111111111111111111111111\n  \
+             data: \"~\"\n  executable: false\n"
+        ));
+    }
+    fs::write(out, yaml).unwrap_or_else(|e| die(&format!("cannot write {out}: {e}")));
+    println!("key config ({period_slots}-slot key periods), slashing ledger and {} funded account(s) written to {out}", funded.len());
 }
 
 /// Fetches the equivocation proofs a node holds and checks each one against
@@ -973,7 +1109,7 @@ fn main() {
             if skip { skip = false; continue; }
             if [
                 "--url", "--period", "--slot", "--out", "--proof-file", "--stake", "--vote-lamports",
-                "--count", "--threads",
+                "--count", "--threads", "--voter", "--key-period-slots", "--fund", "--tps",
             ]
                 .contains(&a.as_str())
             {
@@ -1069,7 +1205,7 @@ fn main() {
                 die("usage: commit-key-root <identity-keypair.json> <vote-keypair.json> [--period N] [--url URL]")
             };
             let period = option("--period").map(|p| p.parse().unwrap_or_else(|_| die("bad period")));
-            commit_key_root(&url, identity, vote, period);
+            commit_key_root(&url, identity, vote, period, option("--voter"));
         }
         Some("make-equivocation") => {
             let (Some(vote), Some(out)) = (positional.get(1), option("--out")) else {
@@ -1100,14 +1236,47 @@ fn main() {
         }
         Some("bench-transfers") => {
             let Some(keyfile) = positional.get(1) else {
-                die("usage: bench-transfers <keyfile> [--count N] [--threads T] [--url URL]")
+                die("usage: bench-transfers <keyfile> [--count N] [--threads T] [--tps RATE] [--url URL]")
             };
             let number = |name: &str, default: usize| {
                 option(name)
                     .map(|v| v.parse::<usize>().unwrap_or_else(|_| die("bad number")))
                     .unwrap_or(default)
             };
-            bench_transfers(&url, keyfile, number("--count", 1_000), number("--threads", 8));
+            bench_transfers(
+                &url,
+                keyfile,
+                number("--count", 1_000),
+                number("--threads", 8),
+                number("--tps", 0),
+            );
+        }
+        Some("genesis-keys") => {
+            let (Some(voter), Some(vote), Some(out)) =
+                (positional.get(1), positional.get(2), option("--out"))
+            else {
+                die("usage: genesis-keys <voter-keypair.json> <vote account address or keypair> \
+                     --out FILE.yml [--key-period-slots N]")
+            };
+            let period_slots = option("--key-period-slots")
+                .map(|v| v.parse::<u32>().unwrap_or_else(|_| die("bad key period")))
+                .unwrap_or(agave_ax_sig::votes::DEFAULT_KEY_TABLE_SLOTS);
+            genesis_keys(voter, vote, period_slots, &out);
+        }
+        Some("genesis-common") => {
+            let Some(out) = option("--out") else {
+                die("usage: genesis-common --out FILE.yml [--key-period-slots N] [--fund ADDRESS=LAMPORTS]...")
+            };
+            let period_slots = option("--key-period-slots")
+                .map(|v| v.parse::<u32>().unwrap_or_else(|_| die("bad key period")))
+                .unwrap_or(agave_ax_sig::votes::DEFAULT_KEY_TABLE_SLOTS);
+            let funded: Vec<String> = args
+                .iter()
+                .zip(args.iter().skip(1))
+                .filter(|(flag, _)| *flag == "--fund")
+                .map(|(_, value)| value.clone())
+                .collect();
+            genesis_common(period_slots, &funded, &out);
         }
         Some("slashing-ledger") => print_slashing_ledger(&url),
         Some("stake-of") => {
@@ -1118,7 +1287,7 @@ fn main() {
             "commands: keygen, node-keygen, address, genesis-account, balance, transfer, \
              verify-finality, verify-equivocation, commit-key-root, make-equivocation, \
              report-equivocation, slashing-ledger, stake-of, register-validator, \
-             bench-transfers",
+             bench-transfers, genesis-keys, genesis-common",
         ),
     }
     let _ = SCHEME_FALCON_512;
@@ -1217,7 +1386,11 @@ mod tests {
         let keypair = FalconKeypair::generate(&mut OsRng);
         let mut wire = transfer_tx(&keypair, false);
         // The transfer amount (42) sits in the last instruction's data.
-        let position = wire.iter().rposition(|b| *b == 42).unwrap();
+        // The eight bytes of the amount. (The last single byte 42 in the
+        // transaction may be in the signature slot at its end, which is
+        // random.)
+        let amount = 42u64.to_le_bytes();
+        let position = wire.windows(8).rposition(|window| window == amount).unwrap();
         wire[position] = 43;
         let view = SanitizedTransactionView::try_new_sanitized(&wire[..], &config()).unwrap();
         assert_eq!(verify_view(&view), Err(PqAuthError::BadSignature));
