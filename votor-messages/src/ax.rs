@@ -197,7 +197,12 @@ pub fn new_signer(seed: [u8; 32], vote_account: &Pubkey, period_slots: u32) -> V
 
 /// Key table chunks a validator sends per slot on top of its votes. At two
 /// per slot an 18,000-slot table (7,800 chunks) is sent about 4.6 times over
-/// one key period.
+/// one key period, and one copy takes 3,900 slots. The white paper counts
+/// each table once (5.36 MB per epoch, 298 bytes per slot and peer). The
+/// rate was tried at one per slot on 2026-12-07: validators restarted late
+/// in a key period then did not have the others' next tables in time, and
+/// stopped finalizing at the rotation until the tables were re-sent. A
+/// lower rate needs receivers that can ask for what they miss.
 pub const KEY_CHUNKS_PER_SLOT: usize = 2;
 /// Chunks of the current period's table re-sent per slot, for nodes that
 /// connected too late to get it beforehand.

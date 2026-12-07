@@ -6987,15 +6987,26 @@ fn test_alpenglow_validator_joins_after_genesis() {
         let wire =
             build_transaction_with_limits(signers, instructions, blockhash, limits.0, limits.1)
                 .unwrap();
-        let signature: String = rpc_client
-            .send(
+        // The RPC node refuses transactions for a moment whenever it is a
+        // slot behind ("node is behind"); that says nothing about the
+        // transaction, so ask again.
+        let mut attempts = 0;
+        let signature: String = loop {
+            match rpc_client.send(
                 RpcRequest::SendTransaction,
                 serde_json::json!([BASE64_STANDARD.encode(&wire), {
                     "encoding": "base64",
                     "preflightCommitment": "processed",
                 }]),
-            )
-            .unwrap_or_else(|err| panic!("{what}: refused: {err}"));
+            ) {
+                Ok(signature) => break signature,
+                Err(err) if attempts < 20 && err.to_string().contains("behind") => {
+                    attempts += 1;
+                    sleep(Duration::from_millis(250));
+                }
+                Err(err) => panic!("{what}: refused: {err}"),
+            }
+        };
         let signature = solana_signature::Signature::from_str(&signature).unwrap();
         let start = Instant::now();
         loop {
