@@ -1,0 +1,36 @@
+[package]
+name = "agave-pq-wallet"
+description = "PoC: command-line wallet that signs transactions with Falcon-512"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+publish = false
+
+[lib]
+name = "agave_pq_wallet"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pq-wallet"
+path = "src/main.rs"
+
+[dependencies]
+agave-ax-sig = { workspace = true }
+agave-pq-auth = { workspace = true, features = ["sign"] }
+agave-transaction-view = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde_json = { workspace = true }
+solana-hash = { workspace = true }
+solana-instruction = { workspace = true }
+solana-keypair = { workspace = true }
+solana-signer = { workspace = true }
+solana-message = { workspace = true, features = ["wincode"] }
+solana-pubkey = { workspace = true }
+solana-signature = { workspace = true }
+solana-stake-interface = { workspace = true, features = ["bincode"] }
+solana-system-interface = { workspace = true, features = ["bincode"] }
+solana-vote-interface = { workspace = true, features = ["bincode"] }
+solana-transaction = { workspace = true, features = ["wincode"] }
+wincode = { workspace = true }
