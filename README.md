@@ -5,8 +5,10 @@ validator votes, node identities, gossip, block propagation and channel key
 exchange use post-quantum schemes (Falcon-512, hash-based one-time signatures,
 ML-KEM-768), following section 5 of the Alpenglow white paper v1.2.
 
-It is a proof of concept: unaudited, not compatible with Solana mainnet or with
-upstream Agave nodes and tooling, and not for use with real funds. Start with
+It is currently a proof of concept: unaudited and not for use with real funds.
+Today it starts from a fresh chain and does not yet interoperate with Solana
+mainnet or with upstream Agave nodes and tooling. A migration path for
+existing accounts and validators is what I am working on next. Start with
 [POSTQUANTUM.md](POSTQUANTUM.md). Build with `pq-wallet/build.sh` as described
 in [docs/postquantum/testing.md](docs/postquantum/testing.md); the
 instructions below are upstream Agave's, unchanged, and partly do not apply.

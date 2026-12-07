@@ -4,9 +4,11 @@ This repository is [Agave](https://github.com/anza-xyz/agave) at tag `v4.4.2`
 with its elliptic-curve cryptography replaced by post-quantum schemes, following
 section 5 of the Alpenglow white paper v1.2 (29 July 2026).
 
-It is a research prototype. It is unaudited, built and tested on one machine,
-and not wire-compatible with Solana mainnet, with upstream Agave or with any
-other post-quantum implementation. Do not run it with real funds.
+It is currently a proof of concept: unaudited, built and tested on one machine.
+Do not run it with real funds. Today it starts from a fresh chain and is not
+yet wire-compatible with Solana mainnet, with upstream Agave or with any other
+post-quantum implementation. A migration path for existing accounts and
+validators is the next piece of work.
 
 The upstream history is kept unchanged below the tag `v4.4.2`. Everything after
 it is this fork. `git diff v4.4.2..master` shows the whole change.
